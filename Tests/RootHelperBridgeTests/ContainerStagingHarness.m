@@ -32,8 +32,38 @@ int main(void)
         Require(CCUniqueDataContainers(root, valid)[@"com.example.target"] == nil, @"duplicate filesystem UUIDs must be omitted");
         Require([CCCurrentDataContainer(@"com.example.target", ^NSString *(NSString *identifier) { return current; }, valid, 0.2)
             isEqualToString:current], @"registered current UUID wins while old UUID still exists");
-        [fm removeItemAtPath:current error:nil];
-        Require([CCUniqueDataContainers(root, valid)[@"com.example.target"] isEqualToString:old], @"unique filesystem path remains discovery evidence");
+        NSError *removalError = nil;
+        Require([fm removeItemAtPath:current error:&removalError], [NSString stringWithFormat:@"remove current fixture: %@", removalError]);
+        NSDictionary<NSString *, NSString *> *unique = CCUniqueDataContainers(root, valid);
+        NSString *discovered = unique[@"com.example.target"];
+        // Foundation's enumerator can return the /private/var spelling of an
+        // input /var URL. Discovery promises the unique directory's identity,
+        // while CCCurrentDataContainer below still requires authoritative registration.
+        int expectedFD = CCOpenStagingDirectory(old);
+        int discoveredFD = discovered ? CCOpenStagingDirectory(discovered) : -1;
+        struct stat expectedInfo = {0}, discoveredInfo = {0};
+        BOOL expectedReadable = expectedFD >= 0 && fstat(expectedFD, &expectedInfo) == 0;
+        BOOL discoveredReadable = discoveredFD >= 0 && fstat(discoveredFD, &discoveredInfo) == 0;
+        BOOL uniqueIdentity = unique.count == 1 && expectedReadable && discoveredReadable &&
+            expectedInfo.st_dev == discoveredInfo.st_dev && expectedInfo.st_ino == discoveredInfo.st_ino;
+        if (uniqueIdentity && ![discovered isEqualToString:old]) {
+            fprintf(stdout, "discovery path alias: expected=%s actual=%s identity=%llu:%llu\n",
+                old.UTF8String, discovered.UTF8String,
+                (unsigned long long)discoveredInfo.st_dev, (unsigned long long)discoveredInfo.st_ino);
+        }
+        if (!uniqueIdentity) {
+            fprintf(stderr, "discovery root=%s expected=%s actual=%s count=%lu expectedIdentity=%llu:%llu actualIdentity=%llu:%llu\n",
+                root.UTF8String, old.UTF8String, discovered.UTF8String ?: "<nil>", (unsigned long)unique.count,
+                (unsigned long long)expectedInfo.st_dev, (unsigned long long)expectedInfo.st_ino,
+                (unsigned long long)discoveredInfo.st_dev, (unsigned long long)discoveredInfo.st_ino);
+            for (NSURL *candidate in [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:root] includingPropertiesForKeys:nil options:0 error:nil]) {
+                fprintf(stderr, "discovery candidate=%s standardized=%s valid=%d\n", candidate.path.UTF8String,
+                    candidate.path.stringByStandardizingPath.UTF8String, valid(candidate.path));
+            }
+        }
+        if (expectedFD >= 0) { close(expectedFD); }
+        if (discoveredFD >= 0) { close(discoveredFD); }
+        Require(uniqueIdentity, @"unique filesystem path remains discovery evidence");
         Require(CCCurrentDataContainer(@"com.example.target", ^NSString *(NSString *identifier) { return nil; }, valid, 0.2) == nil,
             @"unregistered app cannot revive the only surviving old UUID");
         Require(CCCurrentDataContainer(@"com.example.target", ^NSString *(NSString *identifier) { return current; }, valid, 0.2) == nil,

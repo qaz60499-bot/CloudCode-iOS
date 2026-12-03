@@ -4465,27 +4465,25 @@ public final class CloudCodeViewModel: ObservableObject {
         }
         defer { endExclusiveOperation(Self.providerKeyMutationOperationKey) }
 
+        var deletionCleanupPending = false
         if provider.source == .custom {
-            providerProfiles.remove(at: providerIndex)
+            var updated = providerProfiles
+            updated.remove(at: providerIndex)
+            let committed: ProviderConfigurationCommit
             do {
-                try persistCustomProviders()
+                committed = try await commitProviderConfiguration(updated, mutations: [])
             } catch {
-                providerProfiles.insert(provider, at: min(providerIndex, providerProfiles.count))
                 lastError = "删除自定义厂商失败：\(error.localizedDescription)"
                 return false
             }
-            for slot in provider.keySlots {
-                let reference = provider.keyReference(for: slot.id)
-                try? keyVault.remove(reference)
-                installedKeyReferences.remove(reference)
-                updateManualProviderKeyOverrides { $0.remove(reference) }
-            }
+            deletionCleanupPending = committed.cleanupPending
             var customOverrides = explicitCustomModelOverrides()
             let prefix = provider.id + "\u{001F}"
             customOverrides = Set(customOverrides.filter { !$0.hasPrefix(prefix) })
             UserDefaults.standard.set(customOverrides.sorted(), forKey: Self.explicitCustomModelOverridesDefaultsKey)
-            try? ProviderLiveModelCatalogCache.remove(providerID: provider.id, from: liveProviderCatalogFileURL)
-            activityLines.append("已删除自定义厂商：\(provider.displayName)。相关 Keychain 项和 Live Catalog 缓存已清理。")
+            activityLines.append(committed.cleanupPending
+                ? "已删除自定义厂商配置：\(provider.displayName)。Key 清理暂不可用，恢复记录已保留。"
+                : "已删除自定义厂商：\(provider.displayName)。相关 Keychain 项和 Live Catalog 缓存已清理。")
         } else {
             providerProfiles[providerIndex].enabled = false
             var hidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenProviderIDsDefaultsKey) ?? [])
@@ -4496,7 +4494,7 @@ public final class CloudCodeViewModel: ObservableObject {
 
         let next = ProviderSelectionResolver.reconcile(ProviderSelectionState(), profiles: providerProfiles)
         applySelection(next)
-        providerKeyCheckMessage = nil
+        providerKeyCheckMessage = deletionCleanupPending ? "配置已删除；Key 清理暂不可用，恢复记录已保留，将在下次显式保存时继续。" : nil
         lastError = nil
         return true
     }
@@ -4536,7 +4534,8 @@ public final class CloudCodeViewModel: ObservableObject {
             endExclusiveOperation(Self.providerKeyMutationOperationKey)
         }
         do {
-            let count = try await commitProviderConfiguration(plan.profiles, mutations: plan.mutations)
+            let committed = try await commitProviderConfiguration(plan.profiles, mutations: plan.mutations)
+            let count = committed.keyCount
             for item in plan.summaries { clearProviderEndpointHealth(providerID: item.id) }
             applySelection(ProviderSelectionResolver.reconcile(
                 ProviderSelectionState(providerID: selectedProviderID, keySlotID: selectedKeySlotID, model: selectedModel),
@@ -4975,10 +4974,11 @@ public final class CloudCodeViewModel: ObservableObject {
     @discardableResult
     private func commitProviderConfiguration(
         _ profiles: [ProviderProfile], mutations: [ProviderKeyMutation]
-    ) async throws -> Int {
+    ) async throws -> ProviderConfigurationCommit {
         guard providerMutationLease != nil else { throw ProviderConfigurationTransactionError.busy }
         let previous = providerProfiles
         let changedIDs = Set(profiles.filter { profile in previous.first(where: { $0.id == profile.id }) != profile }.map(\.id))
+            .union(previous.filter { old in !profiles.contains(where: { $0.id == old.id }) }.map(\.id))
         // Cache invalidation is safe before commit; it cannot change the credential/endpoint pair.
         for id in changedIDs { try ProviderLiveModelCatalogCache.remove(providerID: id, from: liveProviderCatalogFileURL) }
         let committed = try await providerConfigurationTransaction.apply(
@@ -4992,12 +4992,16 @@ public final class CloudCodeViewModel: ObservableObject {
                 return mutations.contains(where: { $0.reference == logical }) ? profile.keyReference(for: slot.id) : nil
             }
         })
+        let reachableReferences = Set(committed.profiles.flatMap { profile in profile.keySlots.map { profile.keyReference(for: $0.id) } })
+        let retiredReferences = Set(previous.flatMap { profile in profile.keySlots.map { profile.keyReference(for: $0.id) } })
+            .subtracting(reachableReferences)
+        installedKeyReferences.subtract(retiredReferences)
         installedKeyReferences.formUnion(references)
-        updateManualProviderKeyOverrides { $0.formUnion(references) }
+        updateManualProviderKeyOverrides { $0.subtract(retiredReferences); $0.formUnion(references) }
         if committed.cleanupPending {
             activityLines.append("配置已保存；旧 Key 清理暂不可用，下次显式保存时将继续清理。")
         }
-        return committed.keyCount
+        return committed
     }
 
     private func persistCustomProviders() throws {
@@ -5011,15 +5015,11 @@ public final class CloudCodeViewModel: ObservableObject {
               size.int64Value >= 0,
               size.int64Value <= 2 * 1024 * 1024,
               let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-              let profiles = try? JSONDecoder().decode([ProviderProfile].self, from: data) else { return [] }
+              let profiles = try? ProviderConfigurationTransaction.decodeProfiles(from: data) else { return [] }
 
         let normalizedProfiles = profiles.map { $0.normalizedForOfficialCompatibilityEndpoint() }
         if normalizedProfiles != profiles {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let migrated = try? encoder.encode(normalizedProfiles) {
-                try? migrated.write(to: url, options: .atomic)
-            }
+            try? ProviderConfigurationTransaction.writeMetadata(normalizedProfiles, to: url)
         }
 
         guard Set(normalizedProfiles.map(\.id)).count == normalizedProfiles.count else { return [] }
@@ -5039,7 +5039,8 @@ public final class CloudCodeViewModel: ObservableObject {
         var data = try files.readFile(at: url, allowedRoot: nil, expectedIdentity: identity, maxBytes: 1_048_577)
         defer { data.resetBytes(in: 0..<data.count) }
         let plan = try ProviderConfigurationTransfer.plan(data: data, profiles: providerProfiles)
-        return try await commitProviderConfiguration(plan.profiles, mutations: plan.mutations)
+        let committed = try await commitProviderConfiguration(plan.profiles, mutations: plan.mutations)
+        return committed.keyCount
     }
 
     private func restoreSessionState() async throws {

@@ -33,7 +33,7 @@ final class ProviderConfigurationTransactionTests: XCTestCase {
             XCTFail("Metadata write should fail")
         } catch { XCTAssertEqual((error as NSError).code, CocoaError.fileWriteNoPermission.rawValue) }
         XCTAssertEqual(vault.snapshot(), [logical: "old-secret"])
-        XCTAssertEqual(try JSONDecoder().decode([ProviderProfile].self, from: Data(contentsOf: url)), [old])
+        XCTAssertEqual(try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url)), [old])
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("transaction.json").path))
     }
 
@@ -53,7 +53,7 @@ final class ProviderConfigurationTransactionTests: XCTestCase {
         XCTAssertEqual(vault.snapshot(), [reference: "new-secret"])
         XCTAssertEqual(committed.baseURL.host, "new.example.com")
         XCTAssertEqual(committed.orderedKeyReferences(selectedKeySlotID: "slot-1"), [reference])
-        XCTAssertEqual(try JSONDecoder().decode([ProviderProfile].self, from: Data(contentsOf: url)), result.profiles)
+        XCTAssertEqual(try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url)), result.profiles)
         XCTAssertFalse(result.cleanupPending)
         let metadata = try String(contentsOf: url, encoding: .utf8)
         XCTAssertFalse(metadata.contains("new-secret"))
@@ -70,7 +70,7 @@ final class ProviderConfigurationTransactionTests: XCTestCase {
         let vault = TransactionTestVault(values: [logical: "old-secret", staged: "new-secret"])
         try await ProviderConfigurationTransaction(metadataURL: url).recover(vault: vault)
         XCTAssertEqual(vault.snapshot(), [logical: "old-secret"])
-        XCTAssertEqual(try JSONDecoder().decode([ProviderProfile].self, from: Data(contentsOf: url)), [old])
+        XCTAssertEqual(try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url)), [old])
     }
 
     func testRecoveryAfterTerminationAfterCommitKeepsNewKeyAndRetiresOldKey() async throws {
@@ -83,7 +83,7 @@ final class ProviderConfigurationTransactionTests: XCTestCase {
         let vault = TransactionTestVault(values: [logical: "old-secret", staged: "new-secret"])
         try await ProviderConfigurationTransaction(metadataURL: url).recover(vault: vault)
         XCTAssertEqual(vault.snapshot(), [staged: "new-secret"])
-        let persisted = try JSONDecoder().decode([ProviderProfile].self, from: Data(contentsOf: url))
+        let persisted = try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url))
         XCTAssertEqual(persisted, [committed])
     }
 
@@ -106,6 +106,59 @@ final class ProviderConfigurationTransactionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
     }
 
+    func testDeletionWriteFailurePreservesKeysEvenWhenBuiltinWasNeverPersisted() async throws {
+        let custom = profile()
+        let builtin = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first)
+        let builtinReference = builtin.keyReference(for: builtin.keySlots[0].id)
+        // Simulate the old array store: it persisted only custom providers, never built-in keys.
+        for persistCustom in [false, true] {
+            let url = try metadataURL()
+            if persistCustom { try JSONEncoder().encode([custom]).write(to: url) }
+            let vault = TransactionTestVault(values: [logical: "custom-secret", builtinReference: "builtin-secret"])
+            let transaction = ProviderConfigurationTransaction(metadataURL: url, writer: { _, _ in
+                throw CocoaError(.fileWriteNoPermission)
+            })
+            do {
+                _ = try await transaction.apply(profiles: [], previousProfiles: [custom, builtin], mutations: [], vault: vault)
+                XCTFail("Deletion metadata did not commit")
+            } catch { XCTAssertEqual((error as NSError).code, CocoaError.fileWriteNoPermission.rawValue) }
+            XCTAssertEqual(vault.snapshot(), [logical: "custom-secret", builtinReference: "builtin-secret"])
+            try await ProviderConfigurationTransaction(metadataURL: url).recover(vault: vault)
+            XCTAssertEqual(vault.snapshot(), [logical: "custom-secret", builtinReference: "builtin-secret"])
+            if persistCustom {
+                XCTAssertEqual(try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url)), [custom])
+            } else { XCTAssertFalse(FileManager.default.fileExists(atPath: url.path)) }
+        }
+    }
+
+    func testDeletionAndSlotRemovalCleanupRecoversAfterCommitAndValidationWrite() async throws {
+        let url = try metadataURL()
+        let custom = profile()
+        var survivor = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first)
+        let survivorReference = survivor.keyReference(for: survivor.keySlots[0].id)
+        let removedSlot = ProviderKeySlot(id: "obsolete-slot", label: "Obsolete", fingerprint: "")
+        let removedReference = ProviderCatalog.keyReference(providerID: survivor.id, keySlotID: removedSlot.id)
+        var previousSurvivor = survivor
+        previousSurvivor.keySlots.append(removedSlot)
+        // Includes a built-in reference missing from the legacy persisted custom-only array.
+        try JSONEncoder().encode([custom]).write(to: url)
+        let vault = TransactionTestVault(values: [logical: "custom-secret", survivorReference: "retained-secret",
+                                                 removedReference: "removed-secret"], failRemove: true)
+        let committed = try await ProviderConfigurationTransaction(metadataURL: url).apply(
+            profiles: [survivor], previousProfiles: [custom, previousSurvivor], mutations: [], vault: vault
+        )
+        XCTAssertEqual(committed.keyCount, 0)
+        XCTAssertTrue(committed.cleanupPending)
+        // A later validation write changes metadata but must retain the transaction commit marker.
+        survivor.readiness = .ready
+        try ProviderConfigurationTransaction.writeMetadata([survivor], to: url)
+        vault.allowRemoval()
+        try await ProviderConfigurationTransaction(metadataURL: url).recover(vault: vault)
+        XCTAssertEqual(vault.snapshot(), [survivorReference: "retained-secret"])
+        XCTAssertEqual(try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url)), [survivor])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("transaction.json").path))
+    }
+
     func testConcurrentApplyIsRejectedWhileKeyVerificationIsSuspended() async throws {
         let url = try metadataURL()
         let old = profile()
@@ -122,7 +175,7 @@ final class ProviderConfigurationTransactionTests: XCTestCase {
         } catch { XCTAssertEqual(error as? ProviderConfigurationTransactionError, .busy) }
         // Until commit, metadata still resolves to the original endpoint + original credential.
         XCTAssertEqual(vault.snapshot()[logical], "old-secret")
-        XCTAssertEqual(try JSONDecoder().decode([ProviderProfile].self, from: Data(contentsOf: url)), [old])
+        XCTAssertEqual(try ProviderConfigurationTransaction.decodeProfiles(from: Data(contentsOf: url)), [old])
         await barrier.release()
         _ = try await first.value
     }

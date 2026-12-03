@@ -41,6 +41,8 @@ jobs:
           python3 -m unittest discover -s scripts/tests -v
 
       - name: Resolve and test core package
+        id: core_tests
+        continue-on-error: true
         run: |
           set -euo pipefail
           swift package resolve
@@ -49,6 +51,8 @@ jobs:
           swift test --parallel 2>&1 | tee build/swift-test.log
 
       - name: Test helper output transport
+        id: helper_transport_tests
+        continue-on-error: true
         run: |
           set -euo pipefail
           TEST_BINARY="$RUNNER_TEMP/root-helper-bridge-tests"
@@ -64,6 +68,8 @@ jobs:
           "$TEST_BINARY"
 
       - name: Test detached assertion signal and teardown lifecycle
+        id: helper_lifecycle_tests
+        continue-on-error: true
         run: |
           set -euo pipefail
           TEST_BINARY="$RUNNER_TEMP/background-assertion-lifecycle-tests"
@@ -74,6 +80,8 @@ jobs:
           "$TEST_BINARY"
 
       - name: Test container selection and installer staging ownership
+        id: container_staging_tests
+        continue-on-error: true
         run: |
           set -euo pipefail
           TEST_BINARY="$RUNNER_TEMP/container-staging-harness"
@@ -305,6 +313,23 @@ jobs:
             CLOUDCODE_SOURCE_SHA="$GITHUB_SHA" \
             build
 
+      - name: Require successful Swift and helper tests before packaging
+        if: always()
+        env:
+          CORE_TEST_OUTCOME: ${{ steps.core_tests.outcome }}
+          HELPER_TRANSPORT_OUTCOME: ${{ steps.helper_transport_tests.outcome }}
+          HELPER_LIFECYCLE_OUTCOME: ${{ steps.helper_lifecycle_tests.outcome }}
+          CONTAINER_STAGING_OUTCOME: ${{ steps.container_staging_tests.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$CORE_TEST_OUTCOME" != "success" || "$HELPER_TRANSPORT_OUTCOME" != "success" || "$HELPER_LIFECYCLE_OUTCOME" != "success" || "$CONTAINER_STAGING_OUTCOME" != "success" ]]; then
+            echo "FAIL: Swift=$CORE_TEST_OUTCOME, helper transport=$HELPER_TRANSPORT_OUTCOME, helper lifecycle=$HELPER_LIFECYCLE_OUTCOME, container staging=$CONTAINER_STAGING_OUTCOME; IPA packaging and upload are blocked" >&2
+            exit 1
+          fi
+
+      - name: Package unsigned device IPA
+        run: |
+          set -euo pipefail
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/CloudCode.app"
           test -d "$APP_PATH"
           mkdir -p build/ipa/Payload
