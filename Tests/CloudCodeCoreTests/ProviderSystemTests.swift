@@ -3086,7 +3086,7 @@ final class ProviderKeychainTests: XCTestCase {
         let restartedVault = KeychainAPIKeyVault(service: service)
         let restartedReplacement = try await restartedVault.key(for: "a1")
         XCTAssertEqual(restartedReplacement, replacement)
-        XCTAssertTrue(restartedVault.contains("a2"))
+        XCTAssertTrue(try restartedVault.contains("a2"))
 
         try restartedVault.remove("a2")
         do {
@@ -3118,10 +3118,10 @@ final class ProviderKeychainTests: XCTestCase {
             try vault.set(value, for: "stress")
             let loaded = try await vault.key(for: "stress")
             XCTAssertEqual(loaded, value)
-            XCTAssertTrue(vault.contains("stress"))
+            XCTAssertTrue(try vault.contains("stress"))
         }
         try vault.remove("stress")
-        XCTAssertFalse(vault.contains("stress"))
+        XCTAssertFalse(try vault.contains("stress"))
         do {
             _ = try await vault.key(for: "stress")
             XCTFail("Deleted stress Key must not remain readable")
