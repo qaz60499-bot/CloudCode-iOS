@@ -3,7 +3,7 @@ set -euo pipefail
 
 IPA_PATH="${1:-}"
 if [[ -z "$IPA_PATH" || ! -f "$IPA_PATH" ]]; then
-  echo "usage: $0 <privileged-private-trollstore-ipa>" >&2
+  echo "usage: $0 <credential-free-privileged-trollstore-ipa>" >&2
   exit 2
 fi
 
@@ -26,58 +26,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 unzip -q "$IPA_PATH" -d "$TMP_DIR"
 APP_PATH="$(find "$TMP_DIR/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
-BOOTSTRAP="$APP_PATH/CloudCode-Provider-Bootstrap.json"
-
-if [[ ! -f "$BOOTSTRAP" ]]; then
-  echo "FAIL: private Provider bootstrap missing from privileged IPA" >&2
-  exit 10
-fi
-
-python3 - "$BOOTSTRAP" <<'PY'
-import hashlib
-import json
-import re
-import sys
-from datetime import datetime
-from pathlib import Path
-
-path = Path(sys.argv[1])
-payload = json.loads(path.read_text(encoding="utf-8"))
-if payload.get("schemaVersion") != 1:
-    raise SystemExit("FAIL: private bootstrap schemaVersion must be 1")
-generated_at = payload.get("generatedAt")
-if not isinstance(generated_at, str) or not generated_at:
-    raise SystemExit("FAIL: private bootstrap generatedAt missing")
-datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
-providers = payload.get("providers")
-if not isinstance(providers, list) or not providers:
-    raise SystemExit("FAIL: private bootstrap has no providers")
-provider_ids = set()
-key_count = 0
-for provider in providers:
-    provider_id = provider.get("providerID")
-    if not isinstance(provider_id, str) or not provider_id or provider_id in provider_ids:
-        raise SystemExit("FAIL: duplicate/invalid providerID in private bootstrap")
-    provider_ids.add(provider_id)
-    slot_ids = set()
-    keys = provider.get("keys")
-    if not isinstance(keys, list) or not keys:
-        raise SystemExit(f"FAIL: provider {provider_id} has no keys")
-    for key in keys:
-        slot_id = key.get("slotID")
-        secret = key.get("secret")
-        fingerprint = key.get("fingerprint")
-        if not isinstance(slot_id, str) or not slot_id or slot_id in slot_ids:
-            raise SystemExit(f"FAIL: duplicate/invalid slotID for {provider_id}")
-        slot_ids.add(slot_id)
-        if not isinstance(secret, str) or not secret:
-            raise SystemExit(f"FAIL: empty secret for {provider_id}/{slot_id}")
-        expected = hashlib.sha256(secret.encode("utf-8")).hexdigest()
-        if fingerprint != expected or not re.fullmatch(r"[0-9a-f]{64}", expected):
-            raise SystemExit(f"FAIL: fingerprint mismatch for {provider_id}/{slot_id}")
-        key_count += 1
-print(f"PASS: private bootstrap validated without printing secrets ({len(provider_ids)} providers, {key_count} keys)")
-PY
+python3 scripts/ipa_delivery.py inspect "$IPA_PATH"
 
 MAIN_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
 ENTITLEMENTS="$TMP_DIR/privileged-entitlements.plist"
@@ -347,5 +296,5 @@ for banned in \
 done
 
 echo "PASS: privileged TrollStore host entitlement set matches the device-compatible no-sandbox/platform/container profile"
-echo "SECURITY: this IPA contains private Provider credentials and privileged entitlements; use only on the user's own TrollStore test device"
+echo "PASS: IPA contains no detected Provider credential files or values"
 echo "NOTE: entitlement presence does not prove device runtime support; capability probes must still verify each operation on-device."

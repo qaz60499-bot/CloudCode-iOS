@@ -46,6 +46,8 @@ public enum ProviderKeyProvisioningError: Error, Equatable, CustomStringConverti
 }
 
 public enum ProviderKeyProvisioner {
+    /// Compatibility helper for callers that only manage credentials. Provider configuration edits
+    /// must use ProviderConfigurationTransaction, which never replaces a live credential in place.
     public static func apply(
         _ mutations: [ProviderKeyMutation],
         vault: MutableAPIKeyVault,

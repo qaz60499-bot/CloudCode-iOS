@@ -2091,7 +2091,7 @@ private struct SettingsView: View {
                         .disabled(model.isProviderKeyMutationInFlight)
                     }
 
-                    Button("从文件导入 Key 配置") {
+                    Button("导入厂商配置（文件 / 粘贴）") {
                         keyInputFocused = false
                         showBootstrapImporter = true
                     }
@@ -2334,11 +2334,8 @@ private struct SettingsView: View {
                          : "\(provider.displayName) 只会从列表隐藏，安装包内置定义不会被物理删除。")
                 }
             }
-            .fileImporter(isPresented: $showBootstrapImporter, allowedContentTypes: [.json]) { result in
-                switch result {
-                case .success(let url): model.importProviderBootstrap(from: url)
-                case .failure(let error): model.lastError = String(describing: error)
-                }
+            .sheet(isPresented: $showBootstrapImporter) {
+                ProviderConfigurationImportView(model: model)
             }
             .fileImporter(isPresented: $showAppProviderImporter, allowedContentTypes: [.zip]) { result in
                 switch result {

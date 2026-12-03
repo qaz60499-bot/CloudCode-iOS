@@ -19,6 +19,8 @@
 #import "GUIAutomation.h"
 #import "PCControlServer.h"
 #import "BackgroundAssertionLifecycle.h"
+#import "ContainerSelection.h"
+#import "IPAStaging.h"
 
 #define CLOUDCODE_PROC_PATH_MAX 4096
 #define CLOUDCODE_ROOT_HELPER_PROTOCOL_MARKER "cloudcode-root-helper-protocol=1"
@@ -872,28 +874,108 @@ static int ProbeIPAInstallCapability(void)
     CloudCodeExitOneShot(0);
 }
 
-static int InstallIPAThroughTrollStore(NSString *ipaPath, NSString *expectedBundleID, NSString *expectedBuild)
+// Restrict privileged recovery to Cloud Code's own data container, never a caller's arbitrary tmp directory.
+static BOOL CCIsOwnIPAStagingRoot(NSString *path)
 {
-    if (getuid() != 0 || geteuid() != 0) { CloudCodeExitOneShot(11); }
+    if (![path.lastPathComponent isEqualToString:@"CloudCodeIPAInstall"] ||
+        ![path.stringByDeletingLastPathComponent.lastPathComponent isEqualToString:@"tmp"]) { return NO; }
+    NSString *container = path.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    NSString *parent = container.stringByDeletingLastPathComponent;
+    if (![parent isEqualToString:@"/var/mobile/Containers/Data/Application"] &&
+        ![parent isEqualToString:@"/private/var/mobile/Containers/Data/Application"]) { return NO; }
+    int fd = CCOpenStagingDirectory(container);
+    if (fd < 0) { return NO; }
+    close(fd);
+    NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfFile:[container stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+    return [metadata[@"MCMMetadataIdentifier"] isEqualToString:@"com.cloudcode.ios"];
+}
+
+static int RecoverIPAStaging(NSString *path)
+{
+    if (getuid() != 0 || geteuid() != 0) { return 11; }
+    if (!CCIsOwnIPAStagingRoot(path)) { return 82; }
+    int root = CCOpenStagingDirectory(path);
+    if (root < 0) { return errno == ENOENT ? 0 : 82; }
+    DIR *entries = fdopendir(dup(root));
+    if (!entries) { close(root); return 82; }
+    NSUInteger visited = 0, removed = 0, active = 0, failed = 0;
+    struct dirent *entry;
+    while (visited < 128 && (entry = readdir(entries))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) { continue; }
+        visited++;
+        NSString *operation = [NSString stringWithUTF8String:entry->d_name];
+        if (![[NSUUID alloc] initWithUUIDString:operation]) { continue; }
+        int directory = openat(root, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        NSDictionary *record = directory >= 0 ? CCReadStagingRecord(directory) : nil;
+        if (directory < 0 || !CCStagingRecordMatches(record, operation, directory) || [record[@"ownerUID"] unsignedIntValue] != 501) {
+            failed++; if (directory >= 0) { close(directory); } continue;
+        }
+        int lease = CCOpenStagingLease(directory, LOCK_EX);
+        if (lease < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) { active++; } else { failed++; }
+            close(directory); continue;
+        }
+        if (CCRemoveStagingOperation(root, operation, directory)) { removed++; } else { failed++; }
+        close(lease); close(directory);
+    }
+    closedir(entries); close(root);
+    fprintf(stdout, "ipa-staging-cleanup: removed=%lu active=%lu failed=%lu visited=%lu\n",
+        (unsigned long)removed, (unsigned long)active, (unsigned long)failed, (unsigned long)visited);
+    return failed > 0 ? 86 : 0;
+}
+
+static int InstallIPAThroughTrollStore(NSString *ipaPath, NSString *expectedBundleID, NSString *expectedBuild, NSString *sha256, uint64_t device, uint64_t inode)
+{
+    if (getuid() != 0 || geteuid() != 0) { return (11); }
     NSString *normalized = NormalizePath(ipaPath);
     if (!IsSafeIPAPath(normalized) || expectedBundleID.length == 0 || expectedBundleID.length > 255 || expectedBuild.length > 128) {
-        CloudCodeExitOneShot(82);
+        return (82);
     }
     NSString *helper = TrollStoreHelperPathFromFilesystem();
-    if (helper.length == 0) { CloudCodeExitOneShot(83); }
+    if (helper.length == 0) { return (83); }
 
+    NSString *operationPath = normalized.stringByDeletingLastPathComponent;
+    NSString *rootPath = operationPath.stringByDeletingLastPathComponent;
+    if (![normalized.lastPathComponent isEqualToString:@"approved.ipa"] || !CCIsOwnIPAStagingRoot(rootPath)) { return 82; }
+    int root = CCOpenStagingDirectory(rootPath);
+    int directory = root >= 0 ? openat(root, operationPath.lastPathComponent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    int lease = -1, archiveFD = -1;
+    NSDictionary *record = nil;
+    BOOL installerFinished = YES;
+    @try {
+        record = directory >= 0 ? CCReadStagingRecord(directory) : nil;
+        NSDictionary *archiveIdentity = record[@"archiveIdentity"];
+        if (!CCStagingRecordMatches(record, operationPath.lastPathComponent, directory) ||
+            [record[@"ownerUID"] unsignedIntValue] != 501 || ![record[@"sha256"] isEqual:sha256] ||
+            ![record[@"phase"] isEqual:@"prepared"] || ![archiveIdentity isKindOfClass:NSDictionary.class] ||
+            ![archiveIdentity[@"device"] isKindOfClass:NSNumber.class] || ![archiveIdentity[@"inode"] isKindOfClass:NSNumber.class] ||
+            [archiveIdentity[@"device"] unsignedLongLongValue] != device ||
+            [archiveIdentity[@"inode"] unsignedLongLongValue] != inode) { return 82; }
+        lease = CCOpenStagingLease(directory, LOCK_SH);
+        if (lease < 0) { return 82; }
+        archiveFD = CCOpenApprovedIPA(directory, sha256, device, inode, YES);
+        if (archiveFD < 0) { fprintf(stderr, "trollstore-install: approved snapshot identity/hash rejected\n"); return 82; }
+        if (!CCWriteStagingPhase(directory, record, @"installing")) { return 82; }
     const char *helperPath = helper.fileSystemRepresentation;
     const char *command = "install";
     const char *mode = "custom";
-    const char *archive = normalized.fileSystemRepresentation;
+    const char *archive = "approved.ipa";
     char *const childArgv[] = {(char *)helperPath, (char *)command, (char *)mode, (char *)archive, NULL};
     pid_t child = 0;
-    int spawnError = posix_spawn(&child, helperPath, NULL, NULL, childArgv, environ);
+    posix_spawn_file_actions_t actions;
+    int spawnError = posix_spawn_file_actions_init(&actions);
+    if (spawnError == 0) {
+        // The root-owned directory is pinned, even if the mobile-owned parent is renamed.
+        spawnError = posix_spawn_file_actions_addfchdir_np(&actions, directory);
+        if (spawnError == 0) { spawnError = posix_spawn(&child, helperPath, &actions, NULL, childArgv, environ); }
+        posix_spawn_file_actions_destroy(&actions);
+    }
     if (spawnError != 0 || child <= 1) {
         fprintf(stderr, "trollstore-install: spawn failed error=%d\n", spawnError);
-        CloudCodeExitOneShot(84);
+        return (84);
     }
 
+    installerFinished = NO;
     int status = 0;
     BOOL reaped = NO;
     for (int attempt = 0; attempt < 900; attempt++) {
@@ -904,14 +986,17 @@ static int InstallIPAThroughTrollStore(NSString *ipaPath, NSString *expectedBund
     }
     if (!reaped) {
         (void)kill(child, SIGKILL);
-        do { } while (waitpid(child, &status, 0) == -1 && errno == EINTR);
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+        installerFinished = waited == child;
         fprintf(stderr, "trollstore-install: timed out after 90 seconds\n");
-        CloudCodeExitOneShot(84);
+        return (84);
     }
+    installerFinished = YES;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         fprintf(stderr, "trollstore-install: helper returned %d\n", code);
-        CloudCodeExitOneShot(84);
+        return (84);
     }
 
     NSString *installedBundlePath = BundlePathForIdentifierFromFilesystem(expectedBundleID);
@@ -924,26 +1009,54 @@ static int InstallIPAThroughTrollStore(NSString *ipaPath, NSString *expectedBund
         fprintf(stderr, "trollstore-install: postcondition mismatch expectedBundle=%s expectedBuild=%s actualBundle=%s actualBuild=%s\n",
                 expectedBundleID.UTF8String ?: "", expectedBuild.UTF8String ?: "",
                 installedBundleID.UTF8String ?: "", installedBuild.UTF8String ?: "");
-        CloudCodeExitOneShot(85);
+        return (85);
     }
     fprintf(stdout, "trollstore-install: verified bundle=%s build=%s\n", installedBundleID.UTF8String ?: "", installedBuild.UTF8String ?: "");
-    CloudCodeExitOneShot(0);
+    return (0);
+    } @finally {
+        if (archiveFD >= 0 && installerFinished && !CCWriteStagingPhase(directory, record, @"finished")) {
+            fprintf(stderr, "trollstore-install: failed to record finished phase\n");
+        }
+        // Only clean after the installer has exited. The inherited lease protects
+        // an orphan installer if this helper itself is terminated mid-install.
+        if (archiveFD >= 0 && installerFinished && lease >= 0 && directory >= 0 && root >= 0 &&
+            !CCRemoveStagingOperation(root, operationPath.lastPathComponent, directory)) {
+            fprintf(stderr, "trollstore-install: staging cleanup incomplete operation=%s\n", operationPath.lastPathComponent.UTF8String);
+        }
+        if (archiveFD >= 0) { close(archiveFD); }
+        if (lease >= 0) { close(lease); }
+        if (directory >= 0) { close(directory); }
+        if (root >= 0) { close(root); }
+    }
+}
+
+static BOOL IsExistingApplicationDataContainer(NSString *path)
+{
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    if (![parent isEqualToString:@"/var/mobile/Containers/Data/Application"] &&
+        ![parent isEqualToString:@"/private/var/mobile/Containers/Data/Application"]) { return NO; }
+    int fd = CCOpenStagingDirectory(path);
+    if (fd < 0) { return NO; }
+    close(fd);
+    return YES;
 }
 
 static NSDictionary<NSString *, NSString *> *DataContainerPathsByBundleID(void)
 {
-    NSString *root = @"/var/mobile/Containers/Data/Application";
-    NSArray<NSString *> *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil] ?: @[];
-    NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary dictionary];
-    for (NSString *entry in entries) {
-        NSString *path = [root stringByAppendingPathComponent:entry];
-        if (!IsSafeDataPath(path)) { continue; }
-        NSString *metadataPath = [path stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
-        NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfFile:metadataPath];
-        NSString *bundleID = [metadata[@"MCMMetadataIdentifier"] isKindOfClass:NSString.class] ? metadata[@"MCMMetadataIdentifier"] : nil;
-        if (bundleID.length > 0 && result[bundleID] == nil) { result[bundleID] = path; }
-    }
-    return result.copy;
+    return CCUniqueDataContainers(@"/var/mobile/Containers/Data/Application", ^BOOL(NSString *path) {
+        return IsExistingApplicationDataContainer(path);
+    });
+}
+
+static NSString *CurrentDataContainer(NSString *bundleID)
+{
+    return CCCurrentDataContainer(bundleID, ^NSString *(NSString *identifier) {
+        id proxy = ApplicationProxy(identifier);
+        NSString *actualID = SafeValue(proxy, @"applicationIdentifier") ?: SafeValue(proxy, @"bundleIdentifier");
+        if (![actualID isEqualToString:identifier]) { return nil; }
+        NSURL *url = SafeValue(proxy, @"dataContainerURL");
+        return [url isKindOfClass:NSURL.class] ? url.path.stringByStandardizingPath : nil;
+    }, ^BOOL(NSString *path) { return IsExistingApplicationDataContainer(path); }, 0.75);
 }
 
 static int PrintInstalledApplicationsJSON(void)
@@ -1355,14 +1468,7 @@ static int PrintAppIntrospectionJSON(NSString *bundleID)
     // before considering the legacy broad enumeration fallback.
     id workspace = Workspace();
     NSString *bundlePath = InstalledBundlePath(workspace, bundleID);
-    NSString *dataPath = DataContainerPathsByBundleID()[bundleID];
-    id exactProxy = nil;
-    if (!IsSafeDataPath(dataPath)) {
-        exactProxy = ApplicationProxy(bundleID);
-        NSURL *dataURL = SafeValue(exactProxy, @"dataContainerURL");
-        NSString *candidateDataPath = [dataURL isKindOfClass:NSURL.class] ? dataURL.path.stringByStandardizingPath : nil;
-        if (IsSafeDataPath(candidateDataPath)) { dataPath = candidateDataPath; }
-    }
+    NSString *dataPath = CurrentDataContainer(bundleID);
     if (!IsSafeBundlePath(bundlePath)) { CloudCodeExitOneShot(44); }
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]];
     if (![info isKindOfClass:NSDictionary.class]) { CloudCodeExitOneShot(78); }
@@ -2007,12 +2113,19 @@ static int CloudCodeRunOneShotCommand(int argc, const char *argv[])
         if ([command isEqualToString:@"probe-ipa-install"]) {
             return ProbeIPAInstallCapability();
         }
+        if ([command isEqualToString:@"cleanup-ipa-staging"]) {
+            if (argc < 3) { return 10; }
+            CloudCodeExitOneShot(RecoverIPAStaging([NSString stringWithUTF8String:argv[2]]));
+        }
         if ([command isEqualToString:@"install-ipa"]) {
-            if (argc < 5) { return 10; }
+            if (argc < 8) { return 10; }
             NSString *ipaPath = [NSString stringWithUTF8String:argv[2]];
             NSString *bundleID = [NSString stringWithUTF8String:argv[3]];
             NSString *build = [NSString stringWithUTF8String:argv[4]];
-            return InstallIPAThroughTrollStore(ipaPath, bundleID, build);
+            NSString *sha256 = [NSString stringWithUTF8String:argv[5]];
+            uint64_t device = strtoull(argv[6], NULL, 10);
+            uint64_t inode = strtoull(argv[7], NULL, 10);
+            CloudCodeExitOneShot(InstallIPAThroughTrollStore(ipaPath, bundleID, build, sha256, device, inode));
         }
         if ([command isEqualToString:@"is-installed"]) {
             if (getuid() != 0 || geteuid() != 0 || argc < 3) { return 11; }

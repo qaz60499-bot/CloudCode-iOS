@@ -368,6 +368,11 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
         try? await diagnosticLogger?.log(level: .info, subsystem: "capability", action: "probe.privileged.stage", result: "keychain")
         let keychainProbe = Self.probeOwnKeychain()
         records.append(record("data.keychain_scope", .data, keychainProbe.status, keychainProbe.detail))
+        if let evidence = keychainProbe.evidence {
+            try? await diagnosticLogger?.log(level: evidence.status == .available ? .info : .warning,
+                subsystem: "capability", action: "probe.host-keychain", result: evidence.status.rawValue,
+                diagnostic: evidence.detail, metadata: evidence.metadata)
+        }
 
         records.append(record("automation.url_scheme", .automation, .deviceValidationRequired,
                               "The app-layer URL-scheme executor is wired and exact calls self-validate system acceptance plus target foreground state; no speculative deep-link probe is performed here."))
@@ -512,7 +517,7 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
         return true
     }
 
-    private static func probeOwnKeychain() -> (status: CapabilityStatus, detail: String) {
+    private static func probeOwnKeychain() -> (status: CapabilityStatus, detail: String, evidence: KeychainProbeEvidence?) {
         #if canImport(Security)
         let service = "CloudCodeIOS.CapabilityProbe"
         let account = UUID().uuidString
@@ -521,34 +526,26 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
-
         var add = query
         add[kSecValueData as String] = Data([0x43, 0x43])
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let addStatus = SecItemAdd(add as CFDictionary, nil)
-        guard addStatus == errSecSuccess else {
-            if addStatus == errSecMissingEntitlement {
-                return (.unavailable, "Keychain runtime probe failed with errSecMissingEntitlement (-34018); the installed signature does not grant the required Keychain identity/access group.")
-            }
-            if addStatus == errSecInteractionNotAllowed {
-                return (.unknown, "Keychain runtime probe could not run because the protected Keychain is currently unavailable (for example while the device is locked).")
-            }
-            return (.unavailable, "Keychain runtime probe failed with OSStatus \(addStatus).")
-        }
-        defer { SecItemDelete(query as CFDictionary) }
-
         var readQuery = query
         readQuery[kSecReturnData as String] = true
         readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &result)
-        guard readStatus == errSecSuccess, let data = result as? Data, data == Data([0x43, 0x43]) else {
-            return (.unavailable, "Keychain write succeeded but read-back verification failed with OSStatus \(readStatus).")
-        }
-        return (.available, "Verified on this runtime by writing, reading and deleting a temporary item in Cloud Code's own Keychain scope.")
+        // A unique account needs no pre-delete. Every outcome records exactly the
+        // add/read/delete/absence calls under the host process's current identity.
+        let evidence = KeychainProbeEvidence.run(
+            add: { SecItemAdd(add as CFDictionary, nil) },
+            read: {
+                var result: CFTypeRef?
+                let status = SecItemCopyMatching(readQuery as CFDictionary, &result)
+                return (status, (result as? Data) == Data([0x43, 0x43]))
+            },
+            delete: { SecItemDelete(query as CFDictionary) },
+            absence: { SecItemCopyMatching(query as CFDictionary, nil) })
+        return (evidence.status, evidence.detail, evidence)
         #else
-        return (.unknown, "Security framework is unavailable on this runtime, so Keychain capability cannot be proven.")
+        return (.unknown, "Security framework is unavailable on this runtime, so Keychain capability cannot be proven.", nil)
         #endif
     }
 

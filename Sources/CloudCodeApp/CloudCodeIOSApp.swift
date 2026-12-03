@@ -69,6 +69,13 @@ private final class CloudCodeAppLauncher: ObservableObject {
                 startupBreadcrumbStore: startupBreadcrumbs,
                 startupRunID: startupRunID
             )
+            if let model {
+                CloudCodeIntentRuntime.register(model)
+                Task {
+                    let detail = await PlatformIPAInstallRecovery.recover()
+                    model.activityLines.append(detail)
+                }
+            }
         }
     }
 }

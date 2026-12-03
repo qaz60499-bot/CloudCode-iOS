@@ -18,24 +18,32 @@ public final class KeychainAPIKeyVault: MutableAPIKeyVault, @unchecked Sendable 
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         if updateStatus == errSecSuccess { return }
-        guard updateStatus == errSecItemNotFound else { throw statusError(updateStatus) }
+        guard updateStatus == errSecItemNotFound else { throw Self.statusError(updateStatus) }
 
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess else { throw statusError(status) }
+        guard status == errSecSuccess else { throw Self.statusError(status) }
     }
 
     public func remove(_ reference: String) throws {
         let status = SecItemDelete(baseQuery(reference: reference) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw statusError(status) }
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw Self.statusError(status) }
     }
 
-    public func contains(_ reference: String) -> Bool {
+    public func contains(_ reference: String) throws -> Bool {
         var query = baseQuery(reference: reference)
         query[kSecMatchLimit as String] = kSecMatchLimitOne
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return try Self.presence(for: status)
+    }
+
+    /// Missing is a single OSStatus. Lock state, missing entitlements and denied access remain errors.
+    static func presence(for status: OSStatus) throws -> Bool {
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess else { throw Self.statusError(status) }
+        return true
     }
 
     public func key(for reference: String) async throws -> String {
@@ -49,7 +57,7 @@ public final class KeychainAPIKeyVault: MutableAPIKeyVault, @unchecked Sendable 
               let value = String(data: data, encoding: .utf8),
               !value.isEmpty else {
             if status == errSecItemNotFound { throw ProviderError.missingAPIKey }
-            if status != errSecSuccess { throw statusError(status) }
+            if status != errSecSuccess { throw Self.statusError(status) }
             throw ProviderError.missingAPIKey
         }
         return value
@@ -63,7 +71,7 @@ public final class KeychainAPIKeyVault: MutableAPIKeyVault, @unchecked Sendable 
         ]
     }
 
-    private func statusError(_ status: OSStatus) -> NSError {
+    private static func statusError(_ status: OSStatus) -> NSError {
         NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
             NSLocalizedDescriptionKey: SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)"
         ])

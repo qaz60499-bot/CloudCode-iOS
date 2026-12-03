@@ -6,6 +6,23 @@ import CloudCodeCore
 import Darwin
 #endif
 
+/// Invoke once from host startup. It shares the existing one-shot helper, never starts a service.
+public enum PlatformIPAInstallRecovery {
+    public static func recover() async -> String {
+        let local = IPAInstallSnapshot.recoverInterrupted()
+        guard FileManager.default.fileExists(atPath: IPAInstallSnapshot.defaultStagingRoot.path) else {
+            return "IPA staging: no pending operations"
+        }
+        #if targetEnvironment(simulator)
+        return "IPA staging simulator localRemoved=\(local.removed) failures=\(local.failures.count)"
+        #else
+        let privileged = EmbeddedRootHelper.recoverIPAStaging()
+        let detail = "IPA staging localRemoved=\(local.removed) active=\(local.active) localFailures=\(local.failures.joined(separator: "; ")); \(privileged.detail)"
+        NSLog("%@", detail)
+        return detail
+        #endif
+    }
+}
 public enum AppUninstallOutcome: Sendable, Equatable {
     case removed
     case removedWithResidualData(String)
@@ -396,8 +413,14 @@ enum EmbeddedRootHelper {
         return RootHelperCapabilitySnapshot(available: false, detail: failureDetail(prefix: "TrollStore IPA 安装能力探测", code: result.code, diagnostic: result.diagnostic))
     }
 
-    static func installIPA(path: String, bundleID: String, build: String) -> (success: Bool, detail: String) {
-        let result = run(["install-ipa", path, bundleID, build], privilege: .root, timeout: 100)
+    static func recoverIPAStaging() -> (success: Bool, detail: String) {
+        let result = run(["cleanup-ipa-staging", IPAInstallSnapshot.defaultStagingRoot.path], privilege: .root, timeout: 8)
+        return (result.code == 0, result.diagnostic.isEmpty ? "IPA staging cleanup exit=\(result.code)" : result.diagnostic)
+    }
+
+    static func installIPA(snapshot: IPAInstallSnapshot, bundleID: String, build: String) -> (success: Bool, detail: String) {
+        let result = run(["install-ipa", snapshot.archiveURL.path, bundleID, build, snapshot.sha256,
+                          String(snapshot.identity.device), String(snapshot.identity.inode)], privilege: .root, timeout: 100)
         if result.code == 0 {
             return (true, result.diagnostic.isEmpty ? "TrollStore helper 已完成签名/安装并核对 Bundle/Build。" : result.diagnostic)
         }
@@ -890,24 +913,17 @@ public actor IOSAppResolver: AppContainerResolving, AppIntrospectionProviding, A
 
     public func dataContainerPath(for bundleID: String) async -> String? {
         if bundleID == Bundle.main.bundleIdentifier { return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).path }
-        if shouldRefreshIndex() { refresh() }
-        if let value = containerPaths[bundleID] { return value }
-        // If the bundle itself is already in the index, an absent container path is a known value,
-        // not evidence that the whole App index is stale.
-        if bundlePaths[bundleID] != nil { return nil }
-
-        // Exact container resolution stays available even when broad installed-App enumeration is
-        // temporarily degraded. The single-App helper verifies the current Bundle ID and returns the
-        // current container UUID dynamically, so no historical UUID path is treated as identity.
-        if let exact = await appIntrospection(bundleID: bundleID), !exact.dataContainerPath.isEmpty {
-            return exact.dataContainerPath
+        // An external reinstall can change the container UUID without invalidating our App list.
+        // Resolve this one Bundle ID afresh; a failed lookup must never return a historical path.
+        cachedIntrospection.removeValue(forKey: bundleID)
+        containerPaths.removeValue(forKey: bundleID)
+        guard let exact = await appIntrospection(bundleID: bundleID),
+              exact.bundleID == bundleID, !exact.dataContainerPath.isEmpty,
+              FileManager.default.directoryExists(at: URL(fileURLWithPath: exact.dataContainerPath, isDirectory: true)) else {
+            containerPaths.removeValue(forKey: bundleID)
+            return nil
         }
-
-        guard enumerationProven, !negativeBundleIDs.contains(bundleID) else { return nil }
-        refresh()
-        if let value = containerPaths[bundleID] { return value }
-        if bundlePaths[bundleID] == nil { negativeBundleIDs.insert(bundleID) }
-        return nil
+        return exact.dataContainerPath
     }
 
     public func canEnumerateInstalledApps() async -> Bool {
@@ -952,8 +968,8 @@ public actor IOSAppResolver: AppContainerResolving, AppIntrospectionProviding, A
         return snapshot
     }
 
-    public func installIPA(path: String, bundleID: String, build: String) async -> (success: Bool, detail: String) {
-        let outcome = EmbeddedRootHelper.installIPA(path: path, bundleID: bundleID, build: build)
+    public func installIPA(snapshot: IPAInstallSnapshot, bundleID: String, build: String) async -> (success: Bool, detail: String) {
+        let outcome = EmbeddedRootHelper.installIPA(snapshot: snapshot, bundleID: bundleID, build: build)
         try? await diagnosticLogger?.log(
             level: outcome.success ? .info : .error,
             subsystem: "root-helper",
@@ -1517,7 +1533,12 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
                 throw ToolRouterError.noExecutionRoute("ipa.install requires path")
             }
             let target = URL(fileURLWithPath: rawPath).standardizedFileURL
-            let inspection = try ipaService.inspect(target, allowedRoot: context.allowedRoot)
+            let snapshot = try IPAInstallSnapshot.stage(target, allowedRoot: context.allowedRoot)
+            defer {
+                do { try snapshot.remove() }
+                catch { NSLog("IPA staging cleanup deferred operation=%@: %@", snapshot.operationID, String(describing: error)) }
+            }
+            let inspection = try ipaService.inspect(snapshot.archiveURL, allowedRoot: snapshot.archiveURL.deletingLastPathComponent())
             guard let bundleID = inspection.bundleIdentifier, Self.isValidBundleIdentifier(bundleID) else {
                 throw ToolRouterError.noExecutionRoute("IPA does not contain a valid bundle identifier")
             }
@@ -1533,7 +1554,7 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
                     title: bundleID == Bundle.main.bundleIdentifier ? "安装 Cloud Code 更新" : "安装 IPA",
                     target: "\(bundleID) · build \(build)",
                     reason: "TrollStore 将对该 IPA 执行 CoreTrust/ldid 签名处理并写入系统 App 安装状态。",
-                    plan: ["检查 IPA 的 Bundle/Build 和归档结构", "通过受限 root helper 调用已安装 TrollStore 的 trollstorehelper", "重新读取安装后的 Bundle ID 与 Build，只有完全匹配才判定成功"],
+                    plan: ["检查 IPA 私有副本的 Bundle/Build、归档结构和内容指纹", "批准后复核同一副本，再通过受限 root helper 调用 TrollStore", "重新读取安装后的 Bundle ID 与 Build，只有完全匹配才判定成功"],
                     risk: descriptor.risk
                 )
                 guard await approval.requestApproval(preview) else { throw TransactionError.confirmationDenied }
@@ -1543,7 +1564,8 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
             guard capability.available else {
                 throw ToolRouterError.noExecutionRoute("ipa.install device validation failed: \(capability.detail)")
             }
-            let outcome = await appResolver.installIPA(path: target.path, bundleID: bundleID, build: build)
+            try snapshot.verify()
+            let outcome = await appResolver.installIPA(snapshot: snapshot, bundleID: bundleID, build: build)
             try await audit.append(AuditEvent(
                 sessionID: call.sessionID,
                 toolCallID: call.id,
@@ -1551,7 +1573,7 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
                 target: target.path,
                 risk: descriptor.risk,
                 result: outcome.success ? "installed_verified" : "install_failed",
-                detail: ["bundleID": bundleID, "build": build, "diagnostic": outcome.detail]
+                detail: ["bundleID": bundleID, "build": build, "approvedSHA256": snapshot.sha256, "diagnostic": outcome.detail]
             ))
             return ToolResult(
                 toolCallID: call.id,

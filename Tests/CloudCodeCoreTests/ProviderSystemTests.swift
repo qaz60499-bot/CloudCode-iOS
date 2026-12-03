@@ -7,7 +7,7 @@ import FoundationNetworking
 
 final class ProviderCatalogTests: XCTestCase {
     func testDesktopSnapshotContainsOnlyRequestedProviders() {
-        let profiles = ProviderCatalog.desktopSnapshot
+        let profiles = HistoricalProviderCatalogFixture.profiles
         XCTAssertEqual(profiles.count, 10)
         XCTAssertFalse(profiles.contains { $0.id.lowercased().contains("seekai") || $0.displayName.lowercased().contains("seekai") })
         XCTAssertTrue(profiles.allSatisfy(\.enabled))
@@ -45,7 +45,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testDesktopSnapshotKeyCountsMatchCurrentEnabledRegistrySnapshot() {
-        let counts = Dictionary(uniqueKeysWithValues: ProviderCatalog.desktopSnapshot.map { ($0.id, $0.keySlots.count) })
+        let counts = Dictionary(uniqueKeysWithValues: HistoricalProviderCatalogFixture.profiles.map { ($0.id, $0.keySlots.count) })
         XCTAssertEqual(counts["tabitoken"], 5)
         XCTAssertEqual(counts["https-ai-fsykk-cn"], 1)
         XCTAssertEqual(counts["ccs-7bdd07431575"], 5)
@@ -56,11 +56,11 @@ final class ProviderCatalogTests: XCTestCase {
         XCTAssertEqual(counts["https-sirthisway-icu"], 5)
         XCTAssertEqual(counts["https-vyceai-com"], 1)
         XCTAssertEqual(counts["https-free-supxh-xin"], 1)
-        XCTAssertEqual(ProviderCatalog.desktopSnapshot.reduce(0) { $0 + $1.keySlots.count }, 23)
+        XCTAssertEqual(HistoricalProviderCatalogFixture.profiles.reduce(0) { $0 + $1.keySlots.count }, 23)
     }
 
     func testTabitokenHasFourModelsFiveKeySlotsAndNativeAnthropicRouting() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.tabitokenID }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.tabitokenID }))
         XCTAssertEqual(provider.baseURL.absoluteString, "https://tabitoken.com")
         XCTAssertEqual(provider.models, [
             "claude-opus-5",
@@ -76,7 +76,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testJustwokerMatchesCurrentDesktopBearerAuthAndExactModelProtocolEvidence() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-api-justwoker-icu" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-api-justwoker-icu" }))
         XCTAssertEqual(provider.authMode, .bearer)
         XCTAssertEqual(provider.models, [
             "claude-opus-5",
@@ -93,21 +93,21 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testGorouterWithoutExactModelProtocolEvidenceKeepsBoundedProtocolCandidates() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "ccs-7bdd07431575" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "ccs-7bdd07431575" }))
         XCTAssertEqual(provider.protocolCandidates(for: "claude-opus-5", keySlotID: "slot-1"), [.anthropic, .openAIChat])
         XCTAssertEqual(provider.protocolCandidates(for: "claude-opus-5", keySlotID: "slot-2"), [.anthropic, .openAIChat])
     }
 
     func testMultiKeyDesktopProvidersEnableSameProviderFailover() throws {
         for id in ["ccs-7bdd07431575", "https-sharellm-cn", "https-sirthisway-icu"] {
-            let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == id }))
+            let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == id }))
             XCTAssertGreaterThan(provider.keySlots.count, 1, id)
             XCTAssertTrue(provider.autoRotateKeys, id)
         }
     }
 
     func testAgentRouterUsesDocumentedProviderOriginButLegacyKeyEvidenceKeepsBoundedProtocols() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-agentrouter-org" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-agentrouter-org" }))
         XCTAssertEqual(provider.baseURL.absoluteString, "https://co.agentrouter.org")
         XCTAssertEqual(provider.authMode, .bearer)
         XCTAssertEqual(provider.protocolFor(model: "claude-opus-4-8", keySlotID: "slot-1"), .anthropic)
@@ -122,14 +122,14 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testAgentRouterUnknownDiscoveredModelUsesModelFamilyOrderingButKeepsFallback() throws {
-        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        var provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.agentRouterID }))
         provider.keySlots[0].models.append(contentsOf: ["claude-future-model", "future-general-model"])
         XCTAssertEqual(provider.protocolCandidates(for: "claude-future-model", keySlotID: "slot-1"), [.anthropic, .openAIChat])
         XCTAssertEqual(provider.protocolCandidates(for: "future-general-model", keySlotID: "slot-1"), [.openAIChat, .anthropic])
     }
 
     func testAgentRouterKeyReplacementClearsOldModelProtocolEvidence() throws {
-        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        var provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.agentRouterID }))
         XCTAssertEqual(provider.protocolCandidates(for: "gpt-5.6-sol", keySlotID: "slot-1"), [.openAIChat, .anthropic])
         provider.updateKeyFingerprint(String(repeating: "a", count: 64), keySlotID: "slot-1", status: .needsValidation)
         XCTAssertTrue(provider.keySlots[0].modelProtocols.isEmpty)
@@ -161,7 +161,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testVyceLunaPrefersDeviceVerifiedChatCompletionsWithBoundedFallbacks() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-vyceai-com" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-vyceai-com" }))
         XCTAssertEqual(
             provider.protocolCandidates(for: "gpt-5.6-luna", keySlotID: "slot-1"),
             [.openAIChat, .openAIResponses, .anthropic]
@@ -266,7 +266,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testAgentRouterLiveCatalogReplacesStaticPickerForSelectedKey() throws {
-        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        var provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.agentRouterID }))
         XCTAssertGreaterThan(provider.selectableModels(for: "slot-1").count, 5)
         let liveModels = ["claude-opus-4-8", "claude-opus-5", "deepseek-v4-flash", "glm-5.3", "gpt-5.6-sol"]
         let discovery = ProviderDiscoveryResult(
@@ -285,7 +285,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testAuthoritativeLiveCatalogCanReplacePreviousModelsWithEmptyWithoutUnion() throws {
-        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        var provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.agentRouterID }))
         XCTAssertFalse(provider.selectableModels(for: "slot-1").isEmpty)
 
         provider.applyLiveModelCatalog([], keySlotID: "slot-1", authoritative: true)
@@ -298,18 +298,18 @@ final class ProviderCatalogTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CloudCodeLiveCatalog-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("live-model-catalogs.json")
-        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        var provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.agentRouterID }))
         let liveModels = ["claude-opus-5", "gpt-5.6-sol", "new-live-model"]
         provider.applyLiveModelCatalog(liveModels, keySlotID: "slot-1", authoritative: true)
         try ProviderLiveModelCatalogCache.persist(provider: provider, keySlotID: "slot-1", to: url)
 
-        let restored = ProviderLiveModelCatalogCache.applyingCachedCatalogs(to: ProviderCatalog.desktopSnapshot, from: url)
+        let restored = ProviderLiveModelCatalogCache.applyingCachedCatalogs(to: HistoricalProviderCatalogFixture.profiles, from: url)
         let restoredProvider = try XCTUnwrap(restored.first(where: { $0.id == ProviderCatalog.agentRouterID }))
         XCTAssertEqual(restoredProvider.selectableModels(for: "slot-1"), liveModels)
 
         let reference = ProviderCatalog.keyReference(providerID: ProviderCatalog.agentRouterID, keySlotID: "slot-1")
         let excluded = ProviderLiveModelCatalogCache.applyingCachedCatalogs(
-            to: ProviderCatalog.desktopSnapshot,
+            to: HistoricalProviderCatalogFixture.profiles,
             from: url,
             excludingKeyReferences: [reference]
         )
@@ -319,7 +319,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testPerKeyModelScopeOverridesProviderCatalog() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-sharellm-cn" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-sharellm-cn" }))
         let key1 = provider.models(for: "slot-1")
         let key2 = provider.models(for: "slot-2")
         XCTAssertFalse(key1.isEmpty)
@@ -330,7 +330,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testProviderSwitchClearsOldKeyAndInvalidModel() throws {
-        let profiles = ProviderCatalog.desktopSnapshot
+        let profiles = HistoricalProviderCatalogFixture.profiles
         let goRouter = try XCTUnwrap(profiles.first(where: { $0.displayName == "gorouter.app" }))
         let initial = ProviderSelectionState(providerID: goRouter.id, keySlotID: "slot-5", model: "claude-opus-5")
         let free = try XCTUnwrap(profiles.first(where: { $0.displayName == "free.supxh.xin" }))
@@ -345,7 +345,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testKeySwitchReScopesModel() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-sharellm-cn" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-sharellm-cn" }))
         let key2OnlyModel = "claude-opus-5"
         XCTAssertTrue(provider.models(for: "slot-2").contains(key2OnlyModel))
         XCTAssertFalse(provider.models(for: "slot-1").contains(key2OnlyModel))
@@ -358,13 +358,13 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testModelScopedKeyRotationSkipsKeysThatDoNotAdvertiseTheSelectedModel() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-sharellm-cn" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-sharellm-cn" }))
         let references = provider.orderedKeyReferences(selectedKeySlotID: "slot-2", model: "claude-opus-5")
         XCTAssertEqual(references, [ProviderCatalog.keyReference(providerID: provider.id, keySlotID: "slot-2")])
     }
 
     func testSelectedKeyIsAlwaysThePrimaryReferenceBeforeSameProviderRotation() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.tabitokenID }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.tabitokenID }))
         for slot in provider.keySlots {
             let references = provider.orderedKeyReferences(selectedKeySlotID: slot.id)
             XCTAssertEqual(references.first, ProviderCatalog.keyReference(providerID: provider.id, keySlotID: slot.id))
@@ -377,11 +377,11 @@ final class ProviderCatalogTests: XCTestCase {
         let data = try JSONEncoder().encode(original)
         let restored = try JSONDecoder().decode(ProviderSelectionState.self, from: data)
         XCTAssertEqual(restored, original)
-        XCTAssertEqual(ProviderSelectionResolver.reconcile(restored, profiles: ProviderCatalog.desktopSnapshot), original)
+        XCTAssertEqual(ProviderSelectionResolver.reconcile(restored, profiles: HistoricalProviderCatalogFixture.profiles), original)
     }
 
     func testSelectionReconciliationStressAlwaysProducesValidScopedState() throws {
-        let profiles = ProviderCatalog.desktopSnapshot
+        let profiles = HistoricalProviderCatalogFixture.profiles
         XCTAssertFalse(profiles.isEmpty)
         for iteration in 0..<2_000 {
             let provider = profiles[iteration % profiles.count]
@@ -398,7 +398,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testCheckpointConfigurationRebindsToCatalogAndRejectsEndpointOrCrossProviderKeyTampering() throws {
-        let profiles = ProviderCatalog.desktopSnapshot
+        let profiles = HistoricalProviderCatalogFixture.profiles
         let provider = try XCTUnwrap(profiles.first(where: { $0.id == ProviderCatalog.tabitokenID }))
         let primary = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: "slot-1")
         let fallback = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: "slot-2")
@@ -452,7 +452,7 @@ final class ProviderCatalogTests: XCTestCase {
     }
 
     func testCheckpointConfigurationCarriesBoundedProtocolFallbacks() throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "ccs-7bdd07431575" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "ccs-7bdd07431575" }))
         let primary = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: "slot-1")
         let resolved = try ProviderCheckpointConfigurationResolver.resolve(payload: [
             "provider.id": provider.id,
@@ -460,7 +460,7 @@ final class ProviderCatalogTests: XCTestCase {
             "provider.model": "claude-opus-5",
             "provider.keyReference": primary,
             "provider.sameProviderFailover": "false"
-        ], profiles: ProviderCatalog.desktopSnapshot)
+        ], profiles: HistoricalProviderCatalogFixture.profiles)
         XCTAssertEqual(resolved.protocolName, ProviderProtocol.anthropic.rawValue)
         XCTAssertEqual(resolved.fallbackProtocolNames, [ProviderProtocol.openAIChat.rawValue])
         XCTAssertEqual(resolved.protocolNamesByKeyReference?[primary], [ProviderProtocol.anthropic.rawValue, ProviderProtocol.openAIChat.rawValue])
@@ -1453,7 +1453,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testProviderProfilePreservesCatalogWhenDiscoveryReturnsEmptyUnavailableResult() throws {
-        var profile = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.tabitokenID }))
+        var profile = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.tabitokenID }))
         let original = profile
         let staleSelection = ProviderSelectionState(providerID: profile.id, keySlotID: "slot-1", model: profile.models[0])
 
@@ -1468,7 +1468,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testProviderProfilePreservesCatalogWhenDiscoveryHasModelsButProtocolIsUnverified() throws {
-        var profile = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-api-justwoker-icu" }))
+        var profile = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-api-justwoker-icu" }))
         let original = profile
 
         profile.applyDiscovery(
@@ -1540,7 +1540,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testProviderProfileLiveDiscoveryEnrichesWithoutShrinkingSelectableCatalog() throws {
-        var profile = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.tabitokenID }))
+        var profile = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == ProviderCatalog.tabitokenID }))
         let originalProviderModels = profile.models
         let originalSlot1Models = profile.selectableModels(for: "slot-1")
         let originalSlot2Models = profile.selectableModels(for: "slot-2")
@@ -1573,7 +1573,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testAuthFailedKeyDoesNotEraseSelectableModels() throws {
-        var profile = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-agentrouter-org" }))
+        var profile = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-agentrouter-org" }))
         let originalModels = profile.selectableModels(for: "slot-1")
         XCTAssertFalse(originalModels.isEmpty)
         profile.keySlots[0].status = .authFailed
@@ -1776,7 +1776,7 @@ final class ProviderProtocolClientTests: XCTestCase {
     }
 
     func testAgentRouterHistoricalDeepSeekSeedUsesOpenAIChatOnLegacyOriginAndBearerAuth() async throws {
-        let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-agentrouter-org" }))
+        let provider = try XCTUnwrap(HistoricalProviderCatalogFixture.profiles.first(where: { $0.id == "https-agentrouter-org" }))
         let slot = try XCTUnwrap(provider.keySlots.first(where: { $0.id == "slot-1" }))
         let protocolName = provider.protocolFor(model: "deepseek-v4-flash", keySlotID: "slot-1")
         XCTAssertEqual(protocolName, .openAIChat)

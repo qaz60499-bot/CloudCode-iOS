@@ -1,16 +1,16 @@
 name: Private Privileged IPA Local Plain Delivery
 
+# Retired: the active iOS CI produces a credential-free IPA from its tested commit.
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  guidance:
-    runs-on: macos-15
+  retired:
+    runs-on: ubuntu-latest
     steps:
-      - name: Plaintext delivery policy
+      - name: Explain retired entry point
         run: |
-          echo "Plaintext privileged IPA must not be uploaded to a public repository because it embeds private Provider credentials."
-          echo "Use the secure delivery workflow for transport, then decrypt locally on the owner's machine and hand off only the final .ipa file."
+          echo 'BLOCKED: this legacy entry point is retired.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Use ios-ci.yml for a credential-free IPA; provider-live-smoke.yml requires explicit provider selection.' >> "$GITHUB_STEP_SUMMARY"
+          exit 1

@@ -139,6 +139,7 @@ public final class CloudCodeViewModel: ObservableObject {
     @Published public private(set) var appProviderPackages: [AppProviderPackageSummary] = []
     @Published public private(set) var appProviderStatusMessages: [String: String] = [:]
     @Published public private(set) var installedKeyReferences: Set<String> = []
+    @Published public private(set) var isProviderConfigurationImportInFlight = false
     @Published public var selectedProviderBackend: ProviderBackend
     @Published public var selectedAppProviderPackageID: String
     @Published public var selectedProviderID: String
@@ -196,6 +197,10 @@ public final class CloudCodeViewModel: ObservableObject {
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var activeRunTokens: [UUID: UUID] = [:]
     private var providerConfigurationGenerations: [String: UUID] = [:]
+    // Held across awaits so an import cannot pair a new Key with an old discovery endpoint.
+    private let providerConfigurationAccess = ProviderConfigurationAccess()
+    private var providerMutationLease: ProviderConfigurationAccess.Lease?
+    private lazy var providerConfigurationTransaction = ProviderConfigurationTransaction(metadataURL: customProviderFileURL)
     private var activeConfigurations: [UUID: ProviderExecutionConfiguration] = [:]
     private var liveSessions: [UUID: AgentSession] = [:]
     private lazy var streamingUIFlushCoordinator = StreamingUIFlushCoordinator { [weak self] sessionID in
@@ -404,12 +409,12 @@ public final class CloudCodeViewModel: ObservableObject {
         let manualOverridesAtLaunch = Set(defaults.stringArray(forKey: Self.manualProviderKeyOverridesDefaultsKey) ?? [])
         let hiddenProviderIDsAtLaunch = Set(defaults.stringArray(forKey: Self.hiddenProviderIDsDefaultsKey) ?? [])
         let allProfiles = ProviderLiveModelCatalogCache.applyingCachedCatalogs(
-            to: ProviderCatalog.desktopSnapshot + customProfiles,
+            to: ProviderConfigurationTransaction.mergingStoredProfiles(customProfiles, with: ProviderCatalog.desktopSnapshot),
             from: liveProviderCatalogFileURL,
             excludingKeyReferences: manualOverridesAtLaunch
         ).map { profile in
             var resolved = profile
-            if hiddenProviderIDsAtLaunch.contains(profile.id) { resolved.enabled = false }
+            if profile.source != .custom { resolved.enabled = !hiddenProviderIDsAtLaunch.contains(profile.id) }
             return resolved
         }
         let rawStoredSelection = ProviderSelectionState(
@@ -999,6 +1004,8 @@ public final class CloudCodeViewModel: ObservableObject {
         }
     }
 
+    public var isReadyForTaskEntry: Bool { didBootstrap && bootstrapTask == nil }
+
     public func bootstrap() {
         guard !didBootstrap, bootstrapTask == nil else { return }
         bootstrapTask = Task {
@@ -1237,12 +1244,13 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     public var bundledPrivateBootstrapAvailable: Bool {
-        Bundle.main.url(forResource: "CloudCode-Provider-Bootstrap", withExtension: "json") != nil
+        false
     }
 
     public func isKeyInstalled(providerID: String, keySlotID: String) -> Bool {
         guard !providerID.isEmpty, !keySlotID.isEmpty else { return false }
-        return installedKeyReferences.contains(ProviderCatalog.keyReference(providerID: providerID, keySlotID: keySlotID))
+        guard let provider = providerProfiles.first(where: { $0.id == providerID }) else { return false }
+        return installedKeyReferences.contains(provider.keyReference(for: keySlotID))
     }
 
     public func keyPresenceLabel(providerID: String, keySlotID: String) -> String {
@@ -1251,13 +1259,16 @@ public final class CloudCodeViewModel: ObservableObject {
 
     @discardableResult
     public func verifySelectedKeyPresence() async -> Bool {
+        guard let readLease = providerConfigurationAccess.beginRead() else { return false }
+        defer { providerConfigurationAccess.end(readLease) }
         guard let provider = selectedProvider, !selectedKeySlotID.isEmpty else {
             providerKeyCheckMessage = "请先选择厂商和 Key。"
             lastError = providerKeyCheckMessage
             return false
         }
         let keySlotID = selectedKeySlotID
-        let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: keySlotID)
+        let reference = provider.keyReference(for: keySlotID)
+        let configurationGeneration = providerConfigurationGenerations[provider.id]
         recordStartupBreadcrumb("provider.key.explicit-check.begin")
         do {
             let value = try await keyVault.key(for: reference)
@@ -1267,6 +1278,7 @@ public final class CloudCodeViewModel: ObservableObject {
             if provider.id == selectedProviderID, keySlotID == selectedKeySlotID {
                 _ = await refreshSelectedProviderModelCatalog(showStatus: false)
             }
+            guard providerConfigurationGenerations[provider.id] == configurationGeneration else { return false }
             if let providerIndex = providerProfiles.firstIndex(where: { $0.id == provider.id }),
                let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: { $0.id == keySlotID }) {
                 switch refresh.state {
@@ -1308,9 +1320,11 @@ public final class CloudCodeViewModel: ObservableObject {
             recordStartupBreadcrumb("provider.key.explicit-check.network-unverified")
             return false
         } catch {
-            installedKeyReferences.remove(reference)
+            if (error as? ProviderError) == .missingAPIKey { installedKeyReferences.remove(reference) }
             recordStartupBreadcrumb("provider.key.explicit-check.failed")
-            providerKeyCheckMessage = "当前 Key 不在 Keychain 或无法读取：\(Self.userFacingProviderBootstrapError(error))"
+            providerKeyCheckMessage = (error as? ProviderError) == .missingAPIKey
+                ? "当前 Key 不在 Keychain，请显式导入配置。"
+                : "当前 Key 无法读取（锁屏或权限状态），未判为缺失：\(Self.userFacingProviderBootstrapError(error))"
             lastError = providerKeyCheckMessage
             return false
         }
@@ -1364,7 +1378,7 @@ public final class CloudCodeViewModel: ObservableObject {
         keySlotID: String,
         apiKey: String
     ) async -> [URL] {
-        let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: keySlotID)
+        let reference = provider.keyReference(for: keySlotID)
         let fingerprint = ProviderFingerprint.sha256(apiKey)
         let candidates = ProviderEndpointRoutingPolicy.candidateBaseURLs(
             providerID: provider.id,
@@ -1399,7 +1413,7 @@ public final class CloudCodeViewModel: ObservableObject {
         keySlotID: String,
         apiKey: String
     ) async {
-        let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: keySlotID)
+        let reference = provider.keyReference(for: keySlotID)
         let fingerprint = ProviderFingerprint.sha256(apiKey)
         await providerRouteState.markSuccessfulBaseURL(
             routingKey: providerHostRoutingKey(
@@ -1415,7 +1429,9 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     @discardableResult
-    public func refreshSelectedProviderModelCatalog(showStatus: Bool = true, cachedModels: [String]? = nil, cachedBaseURL: URL? = nil, cachedKeyFingerprint: String? = nil) async -> Bool {
+    public func refreshSelectedProviderModelCatalog(showStatus: Bool = true, cachedModels: [String]? = nil, cachedBaseURL: URL? = nil, cachedKeyFingerprint: String? = nil, mutationOwner: ProviderConfigurationAccess.Lease? = nil) async -> Bool {
+        guard let readLease = providerConfigurationAccess.beginRead(ownedBy: mutationOwner) else { return false }
+        defer { providerConfigurationAccess.end(readLease) }
         if showStatus {
             // This method is invoked from the Network Provider section's explicit "refresh models"
             // action. Treat that user action as a routing choice, just like changing provider/key/model.
@@ -1435,7 +1451,7 @@ public final class CloudCodeViewModel: ObservableObject {
         // cheap and does not burn quota across dozens of models.
         let keySlotID = selectedKeySlotID
         let configurationGeneration = providerConfigurationGenerations[provider.id]
-        let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: keySlotID)
+        let reference = provider.keyReference(for: keySlotID)
         do {
             let apiKey = try await keyVault.key(for: reference)
             guard !apiKey.isEmpty else { throw ProviderError.missingAPIKey }
@@ -1686,7 +1702,7 @@ public final class CloudCodeViewModel: ObservableObject {
             return false
         }
         guard beginExclusiveOperation(Self.providerKeyMutationOperationKey) else {
-            lastError = "另一个厂商 Key 操作正在进行中。"
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
             return false
         }
         defer { endExclusiveOperation(Self.providerKeyMutationOperationKey) }
@@ -1694,30 +1710,17 @@ public final class CloudCodeViewModel: ObservableObject {
         recordStartupBreadcrumb("provider.key.save.begin")
         let incomingFingerprint = ProviderFingerprint.sha256(normalizedSecret)
         do {
-            _ = try await ProviderKeyProvisioner.apply(
-                [ProviderKeyMutation(reference: reference, secret: normalizedSecret)],
-                vault: keyVault
-            )
-            installedKeyReferences.insert(reference)
-            updateManualProviderKeyOverrides { overrides in
-                _ = overrides.insert(reference)
+            guard let index = providerProfiles.firstIndex(where: { $0.id == providerID }),
+                  providerProfiles[index].keySlots.contains(where: { $0.id == keySlotID }) else {
+                throw ProviderConfigurationTransactionError.invalidMutation
             }
+            var updated = providerProfiles
+            updated[index].updateKeyFingerprint(incomingFingerprint, keySlotID: keySlotID, status: .needsValidation)
+            _ = try await commitProviderConfiguration(updated, mutations: [ProviderKeyMutation(reference: reference, secret: normalizedSecret)])
 
-            if let providerIndex = providerProfiles.firstIndex(where: { $0.id == providerID }),
-               let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: { $0.id == keySlotID }) {
-                providerProfiles[providerIndex].updateKeyFingerprint(
-                    incomingFingerprint,
-                    keySlotID: keySlotID,
-                    status: .needsValidation
-                )
-                if providerProfiles[providerIndex].source == .custom {
-                    try? persistCustomProviders()
-                }
-            }
-
-            await refreshLiveProviderMetadataIfNeeded(providerID: providerID, keySlotID: keySlotID, apiKey: normalizedSecret)
+            await refreshLiveProviderMetadataIfNeeded(providerID: providerID, keySlotID: keySlotID, apiKey: normalizedSecret, mutationOwner: providerMutationLease)
             if providerID == selectedProviderID, keySlotID == selectedKeySlotID {
-                _ = await refreshSelectedProviderModelCatalog(showStatus: false)
+                _ = await refreshSelectedProviderModelCatalog(showStatus: false, mutationOwner: providerMutationLease)
             }
             clearProviderEndpointHealth(providerID: providerID)
             providerFailureSessionIDs.remove(session.id)
@@ -1916,6 +1919,10 @@ public final class CloudCodeViewModel: ObservableObject {
         imageFilename: String,
         allowCheckpointResume: Bool
     ) {
+        guard !isProviderKeyMutationInFlight else {
+            lastError = "正在保存厂商配置，请等待保存完成后再发送。"
+            return
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || imageData != nil else { return }
         if let imageData, (imageData.isEmpty || imageData.count > ChatMessageAttachmentPolicy.maxImageBytes) {
@@ -2785,6 +2792,10 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     public func resumeTask(_ checkpoint: TaskCheckpoint) {
+        guard !isProviderKeyMutationInFlight else {
+            lastError = "正在保存厂商配置，请等待保存完成后再继续任务。"
+            return
+        }
         let sessionID = checkpoint.sessionID
         guard !runningSessionIDs.contains(sessionID) else { return }
         let operationKey = checkpointOperationKey(checkpoint.id)
@@ -4189,7 +4200,7 @@ public final class CloudCodeViewModel: ObservableObject {
     ) {
         let operationKey = Self.providerKeyMutationOperationKey
         guard beginExclusiveOperation(operationKey) else {
-            lastError = "另一个厂商 Key 操作正在进行中。"
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
             return
         }
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4267,21 +4278,9 @@ public final class CloudCodeViewModel: ObservableObject {
                     source: .custom,
                     customModelAllowed: true
                 ).normalizedForOfficialCompatibilityEndpoint()
-                try keyVault.set(apiKey, for: reference)
-                let stored = try await keyVault.key(for: reference)
-                guard stored == apiKey else { throw ProviderKeyProvisioningError.verificationFailed(reference) }
-                installedKeyReferences.insert(reference)
-                updateManualProviderKeyOverrides { overrides in
-                    _ = overrides.insert(reference)
-                }
-
-                providerProfiles.append(profile)
-                do {
-                    try persistCustomProviders()
-                } catch {
-                    providerProfiles.removeAll { $0.id == providerID }
-                    throw error
-                }
+                _ = try await commitProviderConfiguration(
+                    providerProfiles + [profile], mutations: [ProviderKeyMutation(reference: reference, secret: apiKey)]
+                )
                 selectProvider(providerID)
                 if !discoveryReady {
                     var overrides = explicitCustomModelOverrides()
@@ -4311,8 +4310,6 @@ public final class CloudCodeViewModel: ObservableObject {
                     metadata: ["label": trimmedLabel, "models": String(models.count), "protocol": resolvedPreferred.rawValue, "authMode": resolvedAuth.rawValue]
                 )
             } catch {
-                try? keyVault.remove(reference)
-                providerProfiles.removeAll { $0.id == providerID }
                 try? await diagnosticLogStore.log(level: .error, subsystem: "provider-discovery", action: "discover", result: "failed", error: error, metadata: ["label": trimmedLabel])
                 lastError = "自定义厂商配置失败：\(error)"
             }
@@ -4330,7 +4327,7 @@ public final class CloudCodeViewModel: ObservableObject {
     ) {
         let operationKey = Self.providerKeyMutationOperationKey
         guard beginExclusiveOperation(operationKey) else {
-            lastError = "另一个厂商 Key 操作正在进行中。"
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
             return
         }
         guard let providerIndex = providerProfiles.firstIndex(where: { $0.id == id }) else {
@@ -4355,7 +4352,7 @@ public final class CloudCodeViewModel: ObservableObject {
         let effectiveAuthMode: ProviderAuthMode = isOfficialGeminiAPI ? .xAPIKey : authMode
         let provider = providerProfiles[providerIndex]
         let slotID = provider.keySlots.first?.id ?? "slot-1"
-        let reference = ProviderCatalog.keyReference(providerID: id, keySlotID: slotID)
+        let reference = provider.keyReference(for: slotID)
         let wasSelected = selectedProviderID == id
         let selectionAtSave = ProviderSelectionState(providerID: selectedProviderID, keySlotID: selectedKeySlotID, model: selectedModel)
 
@@ -4364,9 +4361,14 @@ public final class CloudCodeViewModel: ObservableObject {
             defer { endExclusiveOperation(operationKey) }
             do {
                 let previousProvider = provider
-                let effectiveKey = !trimmedKey.isEmpty
-                    ? trimmedKey
-                    : ((try? await keyVault.key(for: reference)) ?? "")
+                let effectiveKey: String
+                if !trimmedKey.isEmpty { effectiveKey = trimmedKey }
+                else { effectiveKey = try await keyVault.optionalKey(for: reference) ?? "" }
+                if baseURL != provider.baseURL || effectiveAuthMode != provider.authMode {
+                    guard !trimmedKey.isEmpty, provider.keySlots.count == 1 else {
+                        throw ProviderConfigurationImportError.retainedKeyConflict
+                    }
+                }
                 let updatedProvider = CustomProviderUpdatePolicy.prepare(
                     previous: previousProvider,
                     label: trimmedLabel,
@@ -4376,23 +4378,13 @@ public final class CloudCodeViewModel: ObservableObject {
                     authMode: effectiveAuthMode,
                     effectiveKey: effectiveKey
                 )
-                if !trimmedKey.isEmpty {
-                    // The existing provisioner snapshots and verifies Keychain, then rolls it back
-                    // if the configuration's atomic save fails. Do not publish key overrides early.
-                    _ = try await ProviderKeyProvisioner.apply(
-                        [ProviderKeyMutation(reference: reference, secret: trimmedKey)],
-                        vault: keyVault,
-                        finalizer: { [self] in
-                            try await MainActor.run {
-                                try self.commitCustomProviderUpdate(updatedProvider, previous: previousProvider)
-                            }
-                        }
-                    )
-                    updateManualProviderKeyOverrides { _ = $0.insert(reference) }
-                } else {
-                    try commitCustomProviderUpdate(updatedProvider, previous: previousProvider)
-                }
-                if !effectiveKey.isEmpty { installedKeyReferences.insert(reference) }
+                var updated = providerProfiles
+                guard let updateIndex = updated.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+                updated[updateIndex] = updatedProvider
+                let mutations = trimmedKey.isEmpty ? [] : [ProviderKeyMutation(
+                    reference: ProviderCatalog.keyReference(providerID: id, keySlotID: slotID), secret: trimmedKey
+                )]
+                _ = try await commitProviderConfiguration(updated, mutations: mutations)
 
                 if wasSelected, selectedProviderID == selectionAtSave.providerID,
                    selectedKeySlotID == selectionAtSave.keySlotID, selectedModel == selectionAtSave.model {
@@ -4418,18 +4410,22 @@ public final class CloudCodeViewModel: ObservableObject {
                 let refresh = await refreshLiveProviderMetadataIfNeeded(
                     providerID: id,
                     keySlotID: slotID,
-                    apiKey: effectiveKey
+                    apiKey: effectiveKey, mutationOwner: providerMutationLease
                 )
                 var catalogRefreshed = false
                 if wasSelected, selectedProviderID == id, selectedKeySlotID == slotID {
                     catalogRefreshed = await refreshSelectedProviderModelCatalog(showStatus: false,
                         cachedModels: refresh.authoritativeModels, cachedBaseURL: refresh.catalogBaseURL,
-                        cachedKeyFingerprint: ProviderFingerprint.sha256(effectiveKey))
+                        cachedKeyFingerprint: ProviderFingerprint.sha256(effectiveKey), mutationOwner: providerMutationLease)
                 }
                 if providerProfiles.first(where: { $0.id == id })?.source == .custom {
                     // Validation is subsequent evidence; a failure here must not undo a committed
                     // configuration or misreport its successful Keychain transaction as failed.
-                    try? persistCustomProviders()
+                    do { try persistCustomProviders() } catch {
+                        providerKeyCheckMessage = "厂商配置与 Key 已保存，但后续验证状态保存失败。"
+                        lastError = error.localizedDescription
+                        return
+                    }
                 }
 
                 providerKeyCheckMessage = refresh.usable
@@ -4464,7 +4460,7 @@ public final class CloudCodeViewModel: ObservableObject {
             return false
         }
         guard beginExclusiveOperation(Self.providerKeyMutationOperationKey) else {
-            lastError = "另一个厂商 Key 操作正在进行中。"
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
             return false
         }
         defer { endExclusiveOperation(Self.providerKeyMutationOperationKey) }
@@ -4479,7 +4475,7 @@ public final class CloudCodeViewModel: ObservableObject {
                 return false
             }
             for slot in provider.keySlots {
-                let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: slot.id)
+                let reference = provider.keyReference(for: slot.id)
                 try? keyVault.remove(reference)
                 installedKeyReferences.remove(reference)
                 updateManualProviderKeyOverrides { $0.remove(reference) }
@@ -4506,6 +4502,11 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     public func restoreHiddenProviders() {
+        guard beginExclusiveOperation(Self.providerKeyMutationOperationKey) else {
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
+            return
+        }
+        defer { endExclusiveOperation(Self.providerKeyMutationOperationKey) }
         var hidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenProviderIDsDefaultsKey) ?? [])
         guard !hidden.isEmpty else { return }
         for index in providerProfiles.indices where hidden.contains(providerProfiles[index].id) && providerProfiles[index].source != .custom {
@@ -4516,10 +4517,49 @@ public final class CloudCodeViewModel: ObservableObject {
         activityLines.append("已恢复显示所有隐藏的内置厂商。")
     }
 
+    public func applyProviderConfigurationImport(_ plan: ProviderConfigurationImportPlan) async -> Bool {
+        guard runningSessionIDs.isEmpty else {
+            lastError = "请等待运行中的任务结束，再导入厂商配置。"
+            return false
+        }
+        guard providerProfiles == plan.originalProfiles else {
+            lastError = "厂商配置已发生变化，请重新读取并核对导入预览。"
+            return false
+        }
+        guard beginExclusiveOperation(Self.providerKeyMutationOperationKey) else {
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
+            return false
+        }
+        isProviderConfigurationImportInFlight = true
+        defer {
+            isProviderConfigurationImportInFlight = false
+            endExclusiveOperation(Self.providerKeyMutationOperationKey)
+        }
+        do {
+            let count = try await commitProviderConfiguration(plan.profiles, mutations: plan.mutations)
+            for item in plan.summaries { clearProviderEndpointHealth(providerID: item.id) }
+            applySelection(ProviderSelectionResolver.reconcile(
+                ProviderSelectionState(providerID: selectedProviderID, keySlotID: selectedKeySlotID, model: selectedModel),
+                profiles: providerProfiles
+            ))
+            providerKeyCheckMessage = "已导入 \(plan.summaries.count) 个厂商、\(count) 个 Key；等待上游验证。"
+            activityLines.append("厂商配置导入完成：\(plan.summaries.count) 个厂商、\(count) 个 Key。")
+            lastError = nil
+            return true
+        } catch {
+            if error is CocoaError {
+                lastError = "配置保存失败或预览已过期。Keychain 写入已进入回滚流程，请重新读取配置。"
+            } else {
+                lastError = "配置导入失败：\(Self.userFacingProviderBootstrapError(error))"
+            }
+            return false
+        }
+    }
+
     public func importProviderBootstrap(from url: URL) {
         let operationKey = Self.providerKeyMutationOperationKey
         guard beginExclusiveOperation(operationKey) else {
-            lastError = "另一个厂商 Key 操作正在进行中。"
+            lastError = "厂商配置正在保存、检查，或有任务运行；请等待完成。"
             return
         }
         Task {
@@ -4530,7 +4570,7 @@ public final class CloudCodeViewModel: ObservableObject {
                     removeSource: true,
                     manualOverridePolicy: .markImportedAsManual
                 )
-                activityLines.append("已将 \(count) 个厂商 Key 导入 Keychain，并删除明文配置源。")
+                activityLines.append("已将 \(count) 个厂商 Key 导入 Keychain；请自行删除私有配置源。")
             } catch {
                 lastError = "私有 Key 配置导入失败：\(Self.userFacingProviderBootstrapError(error))"
             }
@@ -4538,104 +4578,23 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     public func importBundledProviderBootstrap() {
-        guard let url = Bundle.main.url(forResource: "CloudCode-Provider-Bootstrap", withExtension: "json") else {
-            lastError = "当前安装包不包含预配置 Key。请使用私有 Key 版 IPA，或选择“从文件导入”。"
-            return
-        }
-        let operationKey = Self.providerKeyMutationOperationKey
-        guard beginExclusiveOperation(operationKey) else {
-            lastError = "另一个厂商 Key 操作正在进行中。"
-            return
-        }
-        Task {
-            defer { endExclusiveOperation(operationKey) }
-            do {
-                let count = try await importProviderBootstrapNow(
-                    from: url,
-                    removeSource: false,
-                    manualOverridePolicy: .preserveManual
-                )
-                activityLines.append("已导入预配置 Key：\(count) 个 Key 已写入 iOS Keychain；手机上已手动更新的 Key 保持不变。")
-            } catch {
-                lastError = "预配置 Key 导入失败：\(Self.userFacingProviderBootstrapError(error))"
-            }
-        }
+        lastError = "安装包不再携带 Key。请使用“导入厂商配置”显式导入私有文件。"
     }
 
     @discardableResult
     public func restoreSelectedKeyFromBundledBootstrap() async -> Bool {
-        guard let provider = selectedProvider, !selectedKeySlotID.isEmpty else {
-            providerKeyCheckMessage = "请先选择要恢复的厂商和 Key。"
-            lastError = providerKeyCheckMessage
-            return false
-        }
-        guard let url = Bundle.main.url(forResource: "CloudCode-Provider-Bootstrap", withExtension: "json") else {
-            providerKeyCheckMessage = "当前安装包不包含预配置 Key。"
-            lastError = providerKeyCheckMessage
-            return false
-        }
-        let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: selectedKeySlotID)
-        guard !isProviderKeyReferenceInUse(reference) else {
-            providerKeyCheckMessage = "当前仍有任务正在使用这个 Key；请先停止任务再恢复预配置值。"
-            lastError = providerKeyCheckMessage
-            return false
-        }
-        guard beginExclusiveOperation(Self.providerKeyMutationOperationKey) else {
-            providerKeyCheckMessage = "另一个厂商 Key 操作正在进行中。"
-            lastError = providerKeyCheckMessage
-            return false
-        }
-        defer { endExclusiveOperation(Self.providerKeyMutationOperationKey) }
-
-        do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            let byteSize = (attributes[.size] as? NSNumber)?.intValue ?? 0
-            guard byteSize > 0, byteSize <= 1_048_576 else { throw CocoaError(.fileReadCorruptFile) }
-            var data = try Data(contentsOf: url, options: [.mappedIfSafe])
-            defer { data.resetBytes(in: 0..<data.count) }
-            let payload = try ProviderBootstrapPayload.decodeBootstrap(from: data)
-            guard payload.schemaVersion == 1,
-                  let providerKeys = bootstrapProviderKeys(for: provider, in: payload),
-                  let key = providerKeys.keys.first(where: { $0.slotID == selectedKeySlotID }),
-                  !key.secret.isEmpty else {
-                throw ProviderError.missingAPIKey
-            }
-            let fingerprint = ProviderFingerprint.sha256(key.secret)
-            if let declared = key.fingerprint, !declared.isEmpty, declared != fingerprint {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            _ = try await ProviderKeyProvisioner.apply(
-                [ProviderKeyMutation(reference: reference, secret: key.secret)],
-                vault: keyVault
-            )
-            installedKeyReferences.insert(reference)
-            updateManualProviderKeyOverrides { $0.remove(reference) }
-            if let providerIndex = providerProfiles.firstIndex(where: { $0.id == provider.id }),
-               let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: { $0.id == selectedKeySlotID }) {
-                providerProfiles[providerIndex].updateKeyFingerprint(
-                    fingerprint,
-                    keySlotID: selectedKeySlotID,
-                    status: .needsValidation
-                )
-            }
-            let refresh = await refreshLiveProviderMetadataIfNeeded(providerID: provider.id, keySlotID: selectedKeySlotID, apiKey: key.secret)
-            _ = await refreshSelectedProviderModelCatalog(showStatus: false)
-            providerKeyCheckMessage = refresh.usable
-                ? "已把当前 Key 恢复为安装包预配置值，并通过上游验证。"
-                : "已把当前 Key 恢复为安装包预配置值；本地写入/回读已通过，但上游仍未验证成功：\(refresh.diagnostic)"
-            lastError = refresh.usable ? nil : providerKeyCheckMessage
-            activityLines.append("\(provider.displayName) / \(selectedKeySlotID) 已明确恢复为安装包预配置 Key；该槽位不再受手动覆盖保护。")
-            return refresh.usable
-        } catch {
-            providerKeyCheckMessage = "恢复当前预配置 Key 失败：\(Self.userFacingProviderBootstrapError(error))"
-            lastError = providerKeyCheckMessage
-            return false
-        }
+        lastError = "安装包不再恢复 Key。请使用“导入厂商配置”重新导入该 Key。"
+        return false
     }
 
     @discardableResult
-    private func refreshLiveProviderMetadataIfNeeded(providerID: String, keySlotID: String, apiKey: String) async -> ProviderLiveMetadataRefreshResult {
+    private func refreshLiveProviderMetadataIfNeeded(providerID: String, keySlotID: String, apiKey: String, mutationOwner: ProviderConfigurationAccess.Lease? = nil) async -> ProviderLiveMetadataRefreshResult {
+        guard let readLease = providerConfigurationAccess.beginRead(ownedBy: mutationOwner) else {
+            return ProviderLiveMetadataRefreshResult(catalogApplied: false, state: .failed, readiness: .needsValidation, modelCount: 0, diagnostic: "配置导入期间暂停上游验证。")
+        }
+        defer { providerConfigurationAccess.end(readLease) }
         guard let providerIndex = providerProfiles.firstIndex(where: { $0.id == providerID }),
+              let slot = providerProfiles[providerIndex].keySlots.first(where: { $0.id == keySlotID }),
               !keySlotID.isEmpty,
               !apiKey.isEmpty else {
             return ProviderLiveMetadataRefreshResult(catalogApplied: false, state: .failed, readiness: .needsValidation, modelCount: 0, diagnostic: "厂商、Key 槽位或 Key 内容缺失。")
@@ -4644,7 +4603,8 @@ public final class CloudCodeViewModel: ObservableObject {
         let configurationGeneration = providerConfigurationGenerations[providerID]
         let isOfficialGeminiAPI = ProviderEndpointPolicy.isOfficialGeminiAPI(profile.baseURL)
         let preferredAuthMode: ProviderAuthMode = isOfficialGeminiAPI ? .xAPIKey : profile.authMode
-        let inferenceProtocols: [ProviderProtocol] = isOfficialGeminiAPI ? [.openAIChat] : profile.protocols
+        let inferenceProtocols: [ProviderProtocol] = isOfficialGeminiAPI ? [.openAIChat]
+            : (profile.source == .custom && !slot.protocols.isEmpty ? slot.protocols : profile.protocols)
         var fallbackInferenceCandidates: [String] = []
         if providerID == selectedProviderID, keySlotID == selectedKeySlotID {
             let selectedCandidate = ProviderEndpointPolicy.normalizedModelID(selectedModel, for: profile.baseURL)
@@ -4882,109 +4842,16 @@ public final class CloudCodeViewModel: ObservableObject {
         _ configuration: ProviderConfiguration,
         sessionID: UUID
     ) async throws {
-        let reference = configuration.apiKeyReference
-        do {
-            let existing = try await keyVault.key(for: reference)
-            guard !existing.isEmpty else { throw ProviderError.missingAPIKey }
-            installedKeyReferences.insert(reference)
-            return
-        } catch {
-            guard (error as? ProviderError) == .missingAPIKey else { throw error }
-        }
-
-        // Respect an explicit manual override. If the user previously replaced this slot and the
-        // Keychain item is now missing, silently falling back to the IPA's bundled value would be
-        // surprising and could route a request with different credentials.
-        guard !manualProviderKeyOverrides().contains(reference) else {
-            try? await diagnosticLogStore.log(
-                level: .warning,
-                subsystem: "provider-key",
-                action: "on-demand-restore",
-                result: "manual-override-missing",
-                sessionID: sessionID,
-                metadata: ["reference": reference]
-            )
-            throw ProviderError.missingAPIKey
-        }
-
-        guard let providerID = configuration.providerID,
-              let provider = providerProfiles.first(where: { $0.id == providerID }),
-              let slotID = keySlotID(for: configuration),
-              let url = Bundle.main.url(forResource: "CloudCode-Provider-Bootstrap", withExtension: "json") else {
-            throw ProviderError.missingAPIKey
-        }
-
-        let operationKey = Self.providerKeyMutationOperationKey
-        guard beginExclusiveOperation(operationKey) else {
-            // Another explicit Key operation may have completed between the initial read and this
-            // point. Re-read once, but do not race a second Keychain mutation.
-            if let existing = try? await keyVault.key(for: reference), !existing.isEmpty {
-                installedKeyReferences.insert(reference)
-                return
-            }
-            throw ProviderError.missingAPIKey
-        }
-        defer { endExclusiveOperation(operationKey) }
-
-        // Re-check after acquiring the mutation slot so two near-simultaneous sends never rewrite
-        // the same Key unnecessarily.
-        if let existing = try? await keyVault.key(for: reference), !existing.isEmpty {
-            installedKeyReferences.insert(reference)
-            return
-        }
-
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        let byteSize = (attributes[.size] as? NSNumber)?.intValue ?? 0
-        guard byteSize > 0, byteSize <= 1_048_576 else { throw CocoaError(.fileReadCorruptFile) }
-        var data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        defer { data.resetBytes(in: 0..<data.count) }
-        let payload = try ProviderBootstrapPayload.decodeBootstrap(from: data)
-        guard payload.schemaVersion == 1,
-              let providerKeys = bootstrapProviderKeys(for: provider, in: payload),
-              let key = providerKeys.keys.first(where: { $0.slotID == slotID }),
-              !key.secret.isEmpty else {
-            throw ProviderError.missingAPIKey
-        }
-
-        let fingerprint = ProviderFingerprint.sha256(key.secret)
-        if let declared = key.fingerprint, !declared.isEmpty, declared != fingerprint {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-
-        _ = try await ProviderKeyProvisioner.apply(
-            [ProviderKeyMutation(reference: reference, secret: key.secret)],
-            vault: keyVault
-        )
-        installedKeyReferences.insert(reference)
-        if let providerIndex = providerProfiles.firstIndex(where: { $0.id == provider.id }) {
-            providerProfiles[providerIndex].updateKeyFingerprint(
-                fingerprint,
-                keySlotID: slotID,
-                status: .needsValidation
-            )
-        }
-        sessionActivityLines[sessionID, default: []].append(
-            "当前请求发现所选 Provider Keychain 项缺失；已从此 IPA 的预配置 Key 恢复当前槽位，并继续同一次 Network Provider 请求。"
-        )
-        try? await diagnosticLogStore.log(
-            level: .info,
-            subsystem: "provider-key",
-            action: "on-demand-restore",
-            result: "restored",
-            sessionID: sessionID,
-            metadata: [
-                "providerID": provider.id,
-                "keySlotID": slotID,
-                "reference": reference
-            ]
-        )
+        let value = try await keyVault.key(for: configuration.apiKeyReference)
+        guard !value.isEmpty else { throw ProviderError.missingAPIKey }
+        installedKeyReferences.insert(configuration.apiKeyReference)
     }
 
     private func keySlotID(for configuration: ProviderConfiguration) -> String? {
         guard let providerID = configuration.providerID,
               let provider = providerProfiles.first(where: { $0.id == providerID }) else { return nil }
         return provider.keySlots.first(where: {
-            ProviderCatalog.keyReference(providerID: provider.id, keySlotID: $0.id) == configuration.apiKeyReference
+            provider.keyReference(for: $0.id) == configuration.apiKeyReference
         })?.id
     }
 
@@ -5041,21 +4908,21 @@ public final class CloudCodeViewModel: ObservableObject {
         let references = provider.orderedKeyReferences(selectedKeySlotID: slot.id, model: selectedModel)
         guard let primary = references.first else { return nil }
         let protocolNamesByKeyReference = Dictionary(uniqueKeysWithValues: provider.keySlots.map { candidateSlot in
-            let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: candidateSlot.id)
+            let reference = provider.keyReference(for: candidateSlot.id)
             let names = (isOfficialGeminiAPI
                 ? [ProviderProtocol.openAIChat]
                 : provider.protocolCandidates(for: selectedModel, keySlotID: candidateSlot.id)).map(\.rawValue)
             return (reference, names)
         })
         let safeProtocolNamesByKeyReference = Dictionary(uniqueKeysWithValues: provider.keySlots.map { candidateSlot in
-            let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: candidateSlot.id)
+            let reference = provider.keyReference(for: candidateSlot.id)
             let names = (isOfficialGeminiAPI
                 ? [ProviderProtocol.openAIChat]
                 : provider.safeProtocolCandidates(for: selectedModel, keySlotID: candidateSlot.id)).map(\.rawValue)
             return (reference, names)
         })
         let keyFingerprintsByReference = Dictionary(uniqueKeysWithValues: provider.keySlots.map { candidateSlot in
-            let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: candidateSlot.id)
+            let reference = provider.keyReference(for: candidateSlot.id)
             return (reference, candidateSlot.fingerprint)
         })
         return ProviderConfiguration(
@@ -5105,26 +4972,36 @@ public final class CloudCodeViewModel: ObservableObject {
         defaults.set(selectedReasoningEffort.rawValue, forKey: "provider.selected.reasoningEffort")
     }
 
-    private func commitCustomProviderUpdate(_ updated: ProviderProfile, previous: ProviderProfile) throws {
-        guard let index = providerProfiles.firstIndex(where: { $0.id == updated.id }) else {
-            throw CancellationError()
+    @discardableResult
+    private func commitProviderConfiguration(
+        _ profiles: [ProviderProfile], mutations: [ProviderKeyMutation]
+    ) async throws -> Int {
+        guard providerMutationLease != nil else { throw ProviderConfigurationTransactionError.busy }
+        let previous = providerProfiles
+        let changedIDs = Set(profiles.filter { profile in previous.first(where: { $0.id == profile.id }) != profile }.map(\.id))
+        // Cache invalidation is safe before commit; it cannot change the credential/endpoint pair.
+        for id in changedIDs { try ProviderLiveModelCatalogCache.remove(providerID: id, from: liveProviderCatalogFileURL) }
+        let committed = try await providerConfigurationTransaction.apply(
+            profiles: profiles, previousProfiles: previous, mutations: mutations, vault: keyVault
+        )
+        providerProfiles = committed.profiles
+        for id in changedIDs { providerConfigurationGenerations[id] = UUID() }
+        let references = Set(committed.profiles.flatMap { profile in
+            profile.keySlots.compactMap { slot -> String? in
+                let logical = ProviderCatalog.keyReference(providerID: profile.id, keySlotID: slot.id)
+                return mutations.contains(where: { $0.reference == logical }) ? profile.keyReference(for: slot.id) : nil
+            }
+        })
+        installedKeyReferences.formUnion(references)
+        updateManualProviderKeyOverrides { $0.formUnion(references) }
+        if committed.cleanupPending {
+            activityLines.append("配置已保存；旧 Key 清理暂不可用，下次显式保存时将继续清理。")
         }
-        providerProfiles[index] = updated
-        do {
-            if updated.source == .custom { try persistCustomProviders() }
-            providerConfigurationGenerations[updated.id] = UUID()
-        } catch {
-            providerProfiles[index] = previous
-            throw error
-        }
+        return committed.keyCount
     }
 
     private func persistCustomProviders() throws {
-        let profiles = providerProfiles.filter { $0.source == .custom }
-        try FileManager.default.createDirectory(at: customProviderFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(profiles).write(to: customProviderFileURL, options: .atomic)
+        try ProviderConfigurationTransaction.writeMetadata(providerProfiles, to: customProviderFileURL)
     }
 
     private static func loadCustomProviders(from url: URL) -> [ProviderProfile] {
@@ -5145,7 +5022,9 @@ public final class CloudCodeViewModel: ObservableObject {
             }
         }
 
-        return normalizedProfiles.filter { $0.enabled && $0.source == .custom }
+        guard Set(normalizedProfiles.map(\.id)).count == normalizedProfiles.count else { return [] }
+        let currentCatalogIDs = Set(ProviderCatalog.desktopSnapshot.map(\.id))
+        return normalizedProfiles.filter { $0.source == .custom || currentCatalogIDs.contains($0.id) }
     }
 
     private func importProviderBootstrapNow(
@@ -5155,145 +5034,12 @@ public final class CloudCodeViewModel: ObservableObject {
     ) async throws -> Int {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let secureMutation = SecureFileMutation()
-        let sourceIdentity = try secureMutation.identity(of: url, allowedRoot: nil)
-        var data = try secureMutation.readFile(
-            at: url,
-            allowedRoot: nil,
-            expectedIdentity: sourceIdentity,
-            maxBytes: 1_048_576
-        )
+        let files = SecureFileMutation()
+        let identity = try files.identity(of: url, allowedRoot: nil)
+        var data = try files.readFile(at: url, allowedRoot: nil, expectedIdentity: identity, maxBytes: 1_048_577)
         defer { data.resetBytes(in: 0..<data.count) }
-        let sourceContentFingerprint = ProviderFingerprint.sha256(data)
-        let payload = try ProviderBootstrapPayload.decodeBootstrap(from: data)
-        guard payload.schemaVersion == 1 else { throw CocoaError(.fileReadCorruptFile) }
-
-        let manualOverrides = manualProviderKeyOverrides()
-        var pending: [(providerID: String, keySlotID: String, reference: String, secret: String)] = []
-        var plannedReferences = Set<String>()
-        for providerKeys in payload.providers {
-            guard let providerIndex = providerProfileIndex(forBootstrapProviderID: providerKeys.providerID) else { continue }
-            let profile = providerProfiles[providerIndex]
-            for key in providerKeys.keys {
-                guard let slot = profile.keySlots.first(where: { $0.id == key.slotID }), !key.secret.isEmpty else { continue }
-                let fingerprint = ProviderFingerprint.sha256(key.secret)
-                if let declared = key.fingerprint, !declared.isEmpty, declared != fingerprint { throw CocoaError(.fileReadCorruptFile) }
-                let reference = ProviderCatalog.keyReference(providerID: profile.id, keySlotID: slot.id)
-                guard plannedReferences.insert(reference).inserted else { throw CocoaError(.fileReadCorruptFile) }
-                if manualOverridePolicy == .preserveManual && manualOverrides.contains(reference) { continue }
-                pending.append((profile.id, slot.id, reference, key.secret))
-            }
-        }
-        guard !pending.isEmpty else {
-            if manualOverridePolicy == .preserveManual, !manualOverrides.isEmpty { return 0 }
-            throw ProviderError.missingAPIKey
-        }
-
-        let mutations = pending.map { ProviderKeyMutation(reference: $0.reference, secret: $0.secret) }
-        let importedCount = try await ProviderKeyProvisioner.apply(
-            mutations,
-            vault: keyVault,
-            finalizer: {
-                if removeSource {
-                    var currentData = try secureMutation.readFile(
-                        at: url,
-                        allowedRoot: nil,
-                        expectedIdentity: sourceIdentity,
-                        maxBytes: 1_048_576
-                    )
-                    defer { currentData.resetBytes(in: 0..<currentData.count) }
-                    guard ProviderFingerprint.sha256(currentData) == sourceContentFingerprint else {
-                        throw SecureFileMutationError.verificationFailed
-                    }
-                    try secureMutation.removeFile(
-                        at: url,
-                        allowedRoot: nil,
-                        expectedIdentity: sourceIdentity
-                    )
-                }
-            }
-        )
-        let importedReferences = Set(pending.map { $0.reference })
-        installedKeyReferences.formUnion(importedReferences)
-        switch manualOverridePolicy {
-        case .preserveManual:
-            break
-        case .markImportedAsManual:
-            updateManualProviderKeyOverrides { $0.formUnion(importedReferences) }
-        case .replaceManual:
-            updateManualProviderKeyOverrides { $0.subtract(importedReferences) }
-        }
-        let skippedForFingerprint = manualOverridePolicy == .preserveManual ? manualOverrides : []
-        try applyProviderBootstrapFingerprints(payload, status: .needsValidation, skippingReferences: skippedForFingerprint)
-        let tabitokenKeys = pending.filter { $0.providerID == ProviderCatalog.tabitokenID }
-        for tabitoken in tabitokenKeys {
-            let usable = await refreshLiveProviderMetadataIfNeeded(
-                providerID: tabitoken.providerID,
-                keySlotID: tabitoken.keySlotID,
-                apiKey: tabitoken.secret
-            )
-            if usable.usable {
-                let preferred = ProviderSelectionResolver.reconcile(
-                    ProviderSelectionState(providerID: tabitoken.providerID, keySlotID: tabitoken.keySlotID, model: selectedModel),
-                    profiles: providerProfiles
-                )
-                applySelection(preferred)
-                break
-            }
-        }
-        return importedCount
-    }
-
-    private func applyProviderBootstrapFingerprints(
-        _ payload: ProviderBootstrapPayload,
-        status: ProviderKeyStatus?,
-        skippingReferences: Set<String> = []
-    ) throws {
-        var customProviderChanged = false
-        for providerKeys in payload.providers {
-            guard let providerIndex = providerProfileIndex(forBootstrapProviderID: providerKeys.providerID) else { continue }
-            for key in providerKeys.keys where !key.secret.isEmpty {
-                guard let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: { $0.id == key.slotID }) else { continue }
-                let reference = ProviderCatalog.keyReference(providerID: providerProfiles[providerIndex].id, keySlotID: key.slotID)
-                if skippingReferences.contains(reference) { continue }
-                let fingerprint = ProviderFingerprint.sha256(key.secret)
-                if let declared = key.fingerprint, !declared.isEmpty, declared != fingerprint {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                providerProfiles[providerIndex].updateKeyFingerprint(
-                    fingerprint,
-                    keySlotID: key.slotID,
-                    status: status
-                )
-                customProviderChanged = customProviderChanged || providerProfiles[providerIndex].source == .custom
-            }
-        }
-        if customProviderChanged { try? persistCustomProviders() }
-    }
-
-    private func providerProfileIndex(forBootstrapProviderID bootstrapProviderID: String) -> Int? {
-        if let exact = providerProfiles.firstIndex(where: { $0.enabled && $0.id == bootstrapProviderID }) {
-            return exact
-        }
-        guard bootstrapProviderID == "https-aistudio-google-com" else { return nil }
-        let geminiIndices = providerProfiles.indices.filter {
-            providerProfiles[$0].enabled && ProviderEndpointPolicy.isOfficialGeminiAPI(providerProfiles[$0].baseURL)
-        }
-        if let selected = geminiIndices.first(where: { providerProfiles[$0].id == selectedProviderID }) {
-            return selected
-        }
-        return geminiIndices.count == 1 ? geminiIndices[0] : nil
-    }
-
-    private func bootstrapProviderKeys(
-        for provider: ProviderProfile,
-        in payload: ProviderBootstrapPayload
-    ) -> ProviderBootstrapPayload.ProviderKeys? {
-        if let exact = payload.providers.first(where: { $0.providerID == provider.id }) {
-            return exact
-        }
-        guard ProviderEndpointPolicy.isOfficialGeminiAPI(provider.baseURL) else { return nil }
-        return payload.providers.first(where: { $0.providerID == "https-aistudio-google-com" })
+        let plan = try ProviderConfigurationTransfer.plan(data: data, profiles: providerProfiles)
+        return try await commitProviderConfiguration(plan.profiles, mutations: plan.mutations)
     }
 
     private func restoreSessionState() async throws {
@@ -5532,12 +5278,12 @@ public final class CloudCodeViewModel: ObservableObject {
               let providerID = configuration.providerID,
               let providerIndex = providerProfiles.firstIndex(where: { $0.id == providerID }),
               let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: {
-                  ProviderCatalog.keyReference(providerID: providerID, keySlotID: $0.id) == configuration.apiKeyReference
+                  providerProfiles[providerIndex].keyReference(for: $0.id) == configuration.apiKeyReference
               }) else { return }
         if providerProfiles[providerIndex].keySlots[slotIndex].status != .verified {
             providerProfiles[providerIndex].keySlots[slotIndex].status = .verified
             if providerProfiles[providerIndex].source == .custom {
-                try? persistCustomProviders()
+                do { try persistCustomProviders() } catch { lastError = "厂商验证状态保存失败：\(error.localizedDescription)" }
             }
         }
     }
@@ -5620,7 +5366,7 @@ public final class CloudCodeViewModel: ObservableObject {
               let providerID = configuration.providerID,
               let providerIndex = providerProfiles.firstIndex(where: { $0.id == providerID }),
               let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: {
-                  ProviderCatalog.keyReference(providerID: providerID, keySlotID: $0.id) == configuration.apiKeyReference
+                  providerProfiles[providerIndex].keyReference(for: $0.id) == configuration.apiKeyReference
               }) else { return }
 
         let status: ProviderKeyStatus
@@ -5634,7 +5380,7 @@ public final class CloudCodeViewModel: ObservableObject {
         }
         providerProfiles[providerIndex].keySlots[slotIndex].status = status
         if providerProfiles[providerIndex].source == .custom {
-            try? persistCustomProviders()
+            do { try persistCustomProviders() } catch { lastError = "厂商验证状态保存失败：\(error.localizedDescription)" }
         }
     }
 
@@ -5693,11 +5439,20 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     private func beginExclusiveOperation(_ key: String) -> Bool {
-        inFlightOperationKeys.insert(key).inserted
+        guard !inFlightOperationKeys.contains(key) else { return false }
+        if key == Self.providerKeyMutationOperationKey {
+            guard let lease = providerConfigurationAccess.beginMutation(hasRunningTasks: !runningSessionIDs.isEmpty) else { return false }
+            providerMutationLease = lease
+        }
+        return inFlightOperationKeys.insert(key).inserted
     }
 
     private func endExclusiveOperation(_ key: String) {
         inFlightOperationKeys.remove(key)
+        if key == Self.providerKeyMutationOperationKey, let lease = providerMutationLease {
+            providerConfigurationAccess.end(lease)
+            providerMutationLease = nil
+        }
     }
 
     private func trashOperationKey(_ id: UUID) -> String { "trash:\(id.uuidString)" }
