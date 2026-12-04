@@ -962,14 +962,7 @@ static int InstallIPAThroughTrollStore(NSString *ipaPath, NSString *expectedBund
     const char *archive = "approved.ipa";
     char *const childArgv[] = {(char *)helperPath, (char *)command, (char *)mode, (char *)archive, NULL};
     pid_t child = 0;
-    posix_spawn_file_actions_t actions;
-    int spawnError = posix_spawn_file_actions_init(&actions);
-    if (spawnError == 0) {
-        // The root-owned directory is pinned, even if the mobile-owned parent is renamed.
-        spawnError = posix_spawn_file_actions_addfchdir_np(&actions, directory);
-        if (spawnError == 0) { spawnError = posix_spawn(&child, helperPath, &actions, NULL, childArgv, environ); }
-        posix_spawn_file_actions_destroy(&actions);
-    }
+    int spawnError = CCSpawnInstallerFromPinnedDirectory(&child, directory, helperPath, childArgv, environ);
     if (spawnError != 0 || child <= 1) {
         fprintf(stderr, "trollstore-install: spawn failed error=%d\n", spawnError);
         return (84);

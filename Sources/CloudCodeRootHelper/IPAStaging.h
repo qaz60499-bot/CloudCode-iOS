@@ -7,9 +7,13 @@
 #import <dirent.h>
 #import <errno.h>
 #import <string.h>
+#import <spawn.h>
 
 static int CCOpenStagingDirectory(NSString *path)
 {
+    // Foundation may spell /private/var as /var when standardizing. Accept that
+    // platform alias before the lexical check; all other links still fail openat.
+    if ([path hasPrefix:@"/private/var/"]) { path = [path substringFromIndex:8]; }
     if (![path hasPrefix:@"/"] || ![path isEqualToString:path.stringByStandardizingPath]) { return -1; }
     // iOS and macOS expose /var as a platform symlink; all subsequent components
     // are opened without following links, including the app's tmp and operation.
@@ -23,6 +27,18 @@ static int CCOpenStagingDirectory(NSString *path)
         fd = next;
     }
     return fd;
+}
+
+// Only the dedicated one-shot install process may call this: its cwd remains
+// pinned until exit. iOS does not provide posix_spawn_file_actions_addfchdir_np.
+// fchdir preserves directory identity even if a mobile-owned ancestor is renamed.
+static int CCSpawnInstallerFromPinnedDirectory(pid_t *child, int directory,
+                                              const char *executable,
+                                              char *const argv[], char *const envp[])
+{
+    *child = 0;
+    if (fchdir(directory) != 0) { return errno; }
+    return posix_spawn(child, executable, NULL, NULL, argv, envp);
 }
 
 static NSDictionary *CCReadStagingRecord(int directory)

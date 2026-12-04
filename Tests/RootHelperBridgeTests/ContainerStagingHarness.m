@@ -29,6 +29,13 @@ int main(void)
             if (fd < 0) { return NO; }
             close(fd); return YES;
         };
+        NSString *physicalOld = [old hasPrefix:@"/var/"] ? [@"/private" stringByAppendingString:old] : old;
+        Require(valid(old) && valid(physicalOld), @"both platform /var spellings open the same valid container");
+        Require(!valid([old stringByAppendingString:@"/../old"]) && !valid(@"relative/path"), @"noncanonical and relative directories remain rejected");
+        NSString *alias = [root stringByAppendingPathComponent:@"alias"];
+        Require([fm createSymbolicLinkAtPath:alias withDestinationPath:old error:nil], @"create untrusted directory symlink");
+        Require(!valid(alias), @"arbitrary directory symlinks remain rejected");
+        Require([fm removeItemAtPath:alias error:nil], @"remove symlink fixture");
         Require(CCUniqueDataContainers(root, valid)[@"com.example.target"] == nil, @"duplicate filesystem UUIDs must be omitted");
         Require([CCCurrentDataContainer(@"com.example.target", ^NSString *(NSString *identifier) { return current; }, valid, 0.2)
             isEqualToString:current], @"registered current UUID wins while old UUID still exists");
@@ -100,6 +107,30 @@ int main(void)
         Require(!CCRemoveStagingOperation(rootFD, operation, directory), @"cleanup refuses symlink contents");
         [fm removeItemAtPath:archivePath error:nil];
         [@"abc" writeToFile:archivePath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+
+        NSString *moved = [directoryPath stringByAppendingString:@"-moved"];
+        Require([fm moveItemAtPath:directoryPath toPath:moved error:nil], @"rename pinned directory");
+        Require([fm createDirectoryAtPath:directoryPath withIntermediateDirectories:NO attributes:nil error:nil], @"replace old pathname");
+        Require([@"wrong" writeToFile:archivePath atomically:NO encoding:NSUTF8StringEncoding error:nil], @"write decoy archive");
+        pid_t launcher = fork();
+        Require(launcher >= 0, @"fork one-shot installer regression");
+        if (launcher == 0) {
+            // Only async-signal-safe C calls after fork; exercise the same spawn
+            // function as the real helper without changing the test parent's cwd.
+            char *args[] = {"/bin/sh", "-c", "test \"$(cat approved.ipa)\" = abc", NULL};
+            char *env[] = {"PATH=/usr/bin:/bin", NULL};
+            pid_t invalid = 0, installer = 0;
+            if (CCSpawnInstallerFromPinnedDirectory(&invalid, -1, args[0], args, env) == 0 || invalid != 0) { _exit(1); }
+            if (CCSpawnInstallerFromPinnedDirectory(&installer, directory, args[0], args, env) != 0) { _exit(2); }
+            int status = 0;
+            pid_t waited;
+            do { waited = waitpid(installer, &status, 0); } while (waited < 0 && errno == EINTR);
+            _exit(waited == installer && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 3);
+        }
+        int launchStatus = 0;
+        Require(waitpid(launcher, &launchStatus, 0) == launcher && WIFEXITED(launchStatus) && WEXITSTATUS(launchStatus) == 0,
+            @"spawn consumes pinned approved.ipa after rename and rejects invalid directory");
+        Require([fm removeItemAtPath:directoryPath error:nil] && [fm moveItemAtPath:moved toPath:directoryPath error:nil], @"restore staging fixture");
 
         int shared = CCOpenStagingLease(directory, LOCK_SH);
         Require(shared >= 0 && CCOpenStagingLease(directory, LOCK_EX) < 0, @"active host lease blocks recovery");
