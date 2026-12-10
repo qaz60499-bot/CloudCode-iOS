@@ -240,6 +240,17 @@ public enum HarnessContextManager {
                     "execution_mode": "ipa_native_pipeline"
                 ]
             ))
+        } else if requestsPhoneDataInspection(in: request)
+                    && !requestsDeviceNativeOperation(in: request)
+                    && !requestsLocalDataAccess(in: request) {
+            hints.append(ChatMessage(
+                role: .system,
+                content: "Harness phone-information hint: use one shared workflow across Apps. Start from fresh foreground AX/OCR and the current App surface; read only the fields the user requested, keep each value tied to its visible same-row label/current-frame evidence, and use bounded native read-only data/document queries only when they directly answer the request. Do not infer hidden content from missing OCR, substitute a different App/data source, mutate private App data to simulate a server-authority action, or claim a state change without a fresh verified postcondition.",
+                providerMetadata: [
+                    "context_layer": "harness_execution",
+                    "execution_mode": "generic_phone_information_inspection"
+                ]
+            ))
         } else if requestsDeviceNativeOperation(in: request) || requestsLocalDataAccess(in: request) {
             hints.append(ChatMessage(
                 role: .system,
@@ -291,7 +302,7 @@ public enum HarnessContextManager {
             "打开", "刷视频", "刷几个", "滑", "滚动", "点赞", "点开", "点击", "界面", "屏幕", "截图", "聊天", "发送", "输入",
             "swipe", "scroll", "tap", "screenshot", "gui", "send", "chat"
         ]
-        if guiMarkers.contains(where: normalized.contains) {
+        if guiMarkers.contains(where: normalized.contains) || requestsPhoneDataInspection(in: request) {
             // GUI execution is dominated by current foreground evidence. Retaining dozens of old
             // screenshot/tool turns makes gateway payloads slower and can trigger compatibility
             // failures without improving the next local action. Full history stays persisted locally.
@@ -430,6 +441,20 @@ public enum HarnessContextManager {
         return markers.contains(where: normalized.contains)
     }
 
+    static func requestsPhoneDataInspection(in request: String) -> Bool {
+        let normalized = request.lowercased()
+        let actionMarkers = [
+            "读取", "读出", "查看", "看看", "看一下", "看", "识别", "提取", "整理", "分析", "解析", "总结", "查询", "搜索", "查找",
+            "read", "inspect", "recognize", "recognise", "extract", "analyze", "summarize", "query", "search", "find", "get", "show", "parse", "classify", "detect"
+        ]
+        let phoneOrDataMarkers = [
+            "手机", "iphone", "应用", "app", "页面", "屏幕", "表单", "订单", "账单", "票据", "记录", "内容", "字段", "列表", "数据", "信息", "参数",
+            "联系人", "聊天", "消息", "图片", "照片", "相册", "文档", "document", "screen", "page", "form", "order", "invoice", "receipt", "record", "field", "contact", "message", "photo", "album"
+        ]
+        return actionMarkers.contains(where: normalized.contains)
+            && phoneOrDataMarkers.contains(where: normalized.contains)
+    }
+
     static func requestsDeviceNativeOperation(in request: String) -> Bool {
         let normalized = request.lowercased()
         let markers = [
@@ -463,7 +488,8 @@ public enum HarnessContextManager {
         let likelyNamedAppOpen = normalized.contains("打开") && [
             "微信", "抖音", "小红书", "浏览器", "设置", "相册", "照片", "视频", "app", "应用", "软件"
         ].contains(where: normalized.contains)
-        let isGUIRequest = likelyNamedAppOpen || guiMarkers.contains(where: normalized.contains)
+        let isPhoneDataInspection = requestsPhoneDataInspection(in: request)
+        let isGUIRequest = likelyNamedAppOpen || guiMarkers.contains(where: normalized.contains) || isPhoneDataInspection
         if isGUIRequest {
             prefixes.formUnion(["apps.", "gui.", "interaction.", "capability."])
         }
@@ -481,6 +507,9 @@ public enum HarnessContextManager {
 
         if requestsLocalDataAccess(in: request) || requestsDeviceNativeOperation(in: request) {
             prefixes.formUnion(["apps.", "files.", "container.", "data.", "json.", "plist.", "sqlite.", "storage.", "trash.", "capability."])
+        }
+        if isPhoneDataInspection {
+            prefixes.formUnion(["apps.", "gui.", "interaction.", "capability.", "container.", "files.", "data."])
         }
         if requestsIPAWorkflow(in: request) {
             prefixes.formUnion(["ipa.", "apps.", "files.", "json.", "plist.", "capability."])
@@ -507,11 +536,17 @@ public enum HarnessContextManager {
                 "gui.tapElementObserve", "gui.tapTextObserve", "gui.tapObserve", "gui.verify",
                 "interaction.confirmTransition", "capability.probe"
             ]
-            if requiresMessageSend(in: request) || messagingMarkers.contains(where: normalized.contains) {
+            if requiresMessageSend(in: request) {
                 guiFastPath.formUnion([
                     "gui.waitForElement", "gui.focusComposerObserve", "gui.typeElementObserve",
                     "gui.typeObserve", "gui.runStructuredPlan", "gui.navigateBack"
                 ])
+            }
+            if isPhoneDataInspection {
+                guiFastPath.formUnion(["gui.waitForElement", "gui.scrollObserve", "gui.navigateBack"])
+                if requiresNavigationSearch(in: request) {
+                    guiFastPath.formUnion(["gui.focusComposerObserve", "gui.typeElementObserve", "gui.typeObserve"])
+                }
             }
             if boundedRepeatedSwipeCount(in: request) != nil || requestsConsecutiveFeedItems(in: request) {
                 guiFastPath.formUnion([
@@ -567,6 +602,21 @@ public enum HarnessContextManager {
             }
             scoped.formUnion(availableNames.intersection(nativeReadOnlyDiscovery))
         }
+        if isPhoneDataInspection && !requestsLocalDataAccess(in: request) {
+            // General phone-data inspection needs one bounded read-only local-data route in
+            // addition to current GUI/OCR tools. It must not expose unrelated file/database
+            // mutations or require an App-specific package before the user names an App.
+            let genericReadOnlyDiscovery: Set<String> = [
+                "apps.inspect", "container.resolve", "container.search", "data.localQuery",
+                "files.search", "files.read", "files.inspectDocument",
+                "sqlite.discover", "sqlite.schema", "sqlite.query", "sqlite.sample"
+            ]
+            scoped.formUnion(availableNames.intersection(genericReadOnlyDiscovery))
+        }
+        // A recognized read-only phone-information request must fail closed when this runtime
+        // exposes none of its bounded observation/read tools. Falling back to the whole registry
+        // could otherwise reveal unrelated mutations such as uninstall, shell, or file writes.
+        if scoped.isEmpty && isPhoneDataInspection { return [] }
         return scoped.isEmpty ? availableNames : scoped
     }
 

@@ -7159,7 +7159,12 @@ final class CloudCodeCoreTests: XCTestCase {
     func testHarnessScopesProviderToolsToCurrentTaskDomain() {
         let available: Set<String> = [
             "apps.launch", "apps.list", "apps.uninstall", "gui.screenshot", "gui.feedSample", "gui.tap", "gui.tapObserve",
-            "interaction.confirmTransition", "capability.probe", "files.read", "sqlite.query", "ipa.inspect", "advanced.shell"
+            "gui.findElement", "gui.tapTextObserve", "gui.verify", "gui.scrollObserve", "gui.navigateBack",
+            "gui.waitForElement", "gui.focusComposerObserve", "gui.typeElementObserve", "gui.typeObserve",
+            "interaction.confirmTransition", "capability.probe",
+            "apps.inspect", "container.resolve", "container.search", "data.localQuery", "files.search", "files.read",
+            "files.inspectDocument", "files.modify", "sqlite.discover", "sqlite.schema", "sqlite.query", "sqlite.sample",
+            "ipa.inspect", "advanced.shell"
         ]
         let gui = HarnessContextManager.scopedProviderToolNames(for: "打开抖音刷五个视频看点赞量", availableNames: available)
         XCTAssertTrue(gui.contains("apps.launch"))
@@ -7173,6 +7178,58 @@ final class CloudCodeCoreTests: XCTestCase {
         XCTAssertFalse(gui.contains("sqlite.query"))
         XCTAssertFalse(gui.contains("ipa.inspect"))
         XCTAssertFalse(gui.contains("advanced.shell"))
+
+        let genericPhoneData = HarnessContextManager.scopedProviderToolNames(
+            for: "识别手机应用页面里的订单编号、状态和金额",
+            availableNames: available
+        )
+        XCTAssertTrue(genericPhoneData.contains("apps.launch"))
+        XCTAssertTrue(genericPhoneData.contains("gui.screenshot"))
+        XCTAssertTrue(genericPhoneData.contains("gui.tapTextObserve"))
+        XCTAssertTrue(genericPhoneData.contains("gui.scrollObserve"))
+        XCTAssertTrue(genericPhoneData.contains("gui.navigateBack"))
+        XCTAssertTrue(genericPhoneData.contains("container.resolve"))
+        XCTAssertTrue(genericPhoneData.contains("data.localQuery"))
+        XCTAssertTrue(genericPhoneData.contains("files.inspectDocument"))
+        XCTAssertTrue(genericPhoneData.contains("sqlite.query"))
+        XCTAssertFalse(genericPhoneData.contains("files.modify"), "generic phone-data discovery remains read-only")
+        XCTAssertFalse(genericPhoneData.contains("gui.typeObserve"), "page recognition alone does not authorize search input")
+        XCTAssertFalse(genericPhoneData.contains("apps.uninstall"))
+        XCTAssertFalse(genericPhoneData.contains("advanced.shell"))
+
+        let reducedPhoneRuntime = HarnessContextManager.scopedProviderToolNames(
+            for: "识别手机应用页面里的订单编号、状态和金额",
+            availableNames: ["apps.uninstall", "advanced.shell", "files.modify", "trash.delete"]
+        )
+        XCTAssertTrue(reducedPhoneRuntime.isEmpty, "a read-only phone request must not fall back to unrelated mutating tools")
+
+        let genericSearch = HarnessContextManager.scopedProviderToolNames(
+            for: "在手机应用里搜索订单号 1029",
+            availableNames: available
+        )
+        XCTAssertTrue(genericSearch.contains("gui.focusComposerObserve"))
+        XCTAssertTrue(genericSearch.contains("gui.typeElementObserve"))
+        XCTAssertTrue(genericSearch.contains("gui.typeObserve"))
+        XCTAssertFalse(genericSearch.contains("files.modify"))
+
+        let chatRead = HarnessContextManager.scopedProviderToolNames(
+            for: "读取手机聊天记录里的联系人和时间",
+            availableNames: available
+        )
+        XCTAssertTrue(chatRead.contains("data.localQuery"))
+        XCTAssertFalse(chatRead.contains("gui.typeObserve"), "read-only chat inspection must not expose search/send input implicitly")
+
+        let genericRequest = "识别手机应用页面里的订单编号、状态和金额"
+        XCTAssertTrue(HarnessContextManager.requestsPhoneDataInspection(in: genericRequest))
+        XCTAssertFalse(HarnessContextManager.requestsPhoneDataInspection(in: "把这个写成更简短的总结"))
+        let hint = HarnessContextManager.executionHint(from: [], currentRequest: genericRequest)
+        XCTAssertEqual(hint?.providerMetadata["execution_mode"], "generic_phone_information_inspection")
+        XCTAssertTrue(hint?.content.contains("fresh foreground AX/OCR") == true)
+        XCTAssertTrue(hint?.content.contains("same-row label/current-frame evidence") == true)
+        XCTAssertTrue(hint?.content.contains("bounded native read-only data/document queries") == true)
+        XCTAssertEqual(HarnessContextManager.providerPolicy(for: genericRequest).maxMessages, 24)
+
+        XCTAssertTrue(HarnessContextManager.requestsPhoneDataInspection(in: "summarize the visible fields on this screen"))
 
         let sendCorrection = HarnessContextManager.scopedProviderToolNames(for: "但是你并没有发送啊", availableNames: available)
         XCTAssertTrue(sendCorrection.contains("gui.screenshot"))
@@ -7378,7 +7435,14 @@ final class CloudCodeCoreTests: XCTestCase {
 
     func testIOSInteractionFrameworkEncodesStableIOSSemanticsAndLearningBoundaries() {
         let instruction = IOSInteractionFramework.coreInstruction
-        for marker in ["return obligation", "navigation stack", "full-screen media", "sheets/modals", "tabs as peer roots", "Before text input", "Learned App-specific preferences"] {
+        let markers = [
+            "return obligation", "navigation stack", "full-screen media", "sheets/modals",
+            "tabs as peer roots", "Before text input", "Learned App-specific preferences",
+            "one general capability across installed Apps",
+            "AppKnowledge and learned aliases are search hints", "same-frame local OCR source",
+            "localVisionLineGroups", "Never infer hidden content from an empty OCR result"
+        ]
+        for marker in markers {
             XCTAssertTrue(instruction.localizedCaseInsensitiveContains(marker))
         }
         for forbiddenLearning in ["passwords", "message text", "permanent screen coordinates", "entitlements", "HID constants"] {

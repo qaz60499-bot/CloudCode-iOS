@@ -135,6 +135,36 @@ final class LocalPerceptionGeometryTests: XCTestCase {
         XCTAssertEqual(match.width, 136, accuracy: 0.0001)
     }
 
+    func testGenericLineGrouperKeepsVisibleLabelsAndValuesTogetherAcrossAppLayouts() {
+        let elements = [
+            LocalPerceptionTextElement(text: "订单号", confidence: 0.96, x: 20, y: 100, width: 56, height: 20),
+            LocalPerceptionTextElement(text: "A-1029", confidence: 0.93, x: 108, y: 101, width: 76, height: 19),
+            LocalPerceptionTextElement(text: "状态", confidence: 0.95, x: 20, y: 134, width: 40, height: 20),
+            LocalPerceptionTextElement(text: "已发货", confidence: 0.92, x: 108, y: 135, width: 56, height: 19),
+            LocalPerceptionTextElement(text: "返回", confidence: 0.99, x: 20, y: 30, width: 40, height: 20)
+        ]
+
+        let groups = LocalPerceptionLineGrouper.groups(in: elements)
+
+        XCTAssertEqual(groups, [[4], [0, 1], [2, 3]])
+        XCTAssertEqual(groups.map { $0.map { elements[$0].text } }, [["返回"], ["订单号", "A-1029"], ["状态", "已发货"]])
+    }
+
+    func testGenericLineGrouperSkipsLowConfidenceEmptyAndInvalidBoxes() {
+        let elements = [
+            LocalPerceptionTextElement(text: "标题", confidence: 0.95, x: 10, y: 100, width: 40, height: 20),
+            LocalPerceptionTextElement(text: "值", confidence: 0.90, x: 90, y: 101, width: 24, height: 20),
+            LocalPerceptionTextElement(text: "低置信度", confidence: 0.05, x: 12, y: 100, width: 72, height: 20),
+            LocalPerceptionTextElement(text: "   ", confidence: 0.99, x: 12, y: 160, width: 40, height: 20),
+            LocalPerceptionTextElement(text: "零宽度", confidence: 0.99, x: 12, y: 190, width: 0, height: 20)
+        ]
+
+        let groups = LocalPerceptionLineGrouper.groups(in: elements)
+
+        XCTAssertEqual(groups, [[0, 1]])
+        XCTAssertEqual(groups.map { $0.map { elements[$0].text } }, [["标题", "值"]])
+    }
+
     func testVisionBoxIsClampedToScreenBoundsAndInvalidBoxesFailClosed() throws {
         let rect = try XCTUnwrap(LocalPerceptionGeometry.topLeftScreenRect(
             normalizedLowerLeftX: -0.05,

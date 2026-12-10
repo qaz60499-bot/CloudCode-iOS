@@ -226,10 +226,15 @@ enum LocalVisionTextObservation {
         ) -> Observation {
             let elements = Array(source.elements.prefix(requestedMaximum))
             let encodedElements: String
-            if let encoded = try? JSONEncoder().encode(elements), encoded.count <= 16 * 1024 {
-                encodedElements = String(data: encoded, encoding: .utf8) ?? "[]"
+            let elementsEncoded: Bool
+            if let encoded = try? JSONEncoder().encode(elements),
+               encoded.count <= 16 * 1024,
+               let encodedString = String(data: encoded, encoding: .utf8) {
+                encodedElements = encodedString
+                elementsEncoded = true
             } else {
                 encodedElements = "[]"
+                elementsEncoded = elements.isEmpty
             }
             var result = source
             result.elements = elements
@@ -237,6 +242,14 @@ enum LocalVisionTextObservation {
             result.payload["localVisionRecognitionElementCount"] = String(source.elements.count)
             result.payload["localVisionElements"] = encodedElements
             result.payload["localVisionText"] = String(elements.map(\.text).joined(separator: " | ").prefix(4_096))
+            let lineGroups = elementsEncoded ? LocalPerceptionLineGrouper.groups(in: elements) : []
+            if let encodedGroups = try? JSONEncoder().encode(lineGroups), encodedGroups.count <= 4 * 1_024 {
+                result.payload["localVisionLineGroups"] = String(data: encodedGroups, encoding: .utf8) ?? "[]"
+                result.payload["localVisionLineGroupsStatus"] = elementsEncoded ? "available" : "unavailable_elements_omitted"
+            } else {
+                result.payload["localVisionLineGroups"] = "[]"
+                result.payload["localVisionLineGroupsStatus"] = "unavailable_payload_limit"
+            }
             let confidences = elements.map(\.confidence)
             if !confidences.isEmpty {
                 let average = confidences.reduce(0, +) / Double(confidences.count)

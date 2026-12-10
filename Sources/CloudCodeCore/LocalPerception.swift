@@ -387,6 +387,77 @@ public enum LocalPerceptionFusion {
     }
 }
 
+/// Groups current-frame AX/OCR text boxes that share a visual baseline. Indices always refer to
+/// the original input array, so callers can attach compact row structure without duplicating
+/// recognized text. This is layout evidence only; it does not infer labels, values, or meaning.
+public enum LocalPerceptionLineGrouper {
+    private struct Row {
+        var indices: [Int]
+
+        func centerY(in elements: [LocalPerceptionTextElement]) -> Double {
+            indices.reduce(0) { $0 + elements[$1].centerY } / Double(indices.count)
+        }
+
+        func averageHeight(in elements: [LocalPerceptionTextElement]) -> Double {
+            indices.reduce(0) { $0 + elements[$1].height } / Double(indices.count)
+        }
+    }
+
+    /// Returns deterministic top-to-bottom groups, with each group ordered left-to-right.
+    /// Low-confidence, empty, non-finite, and zero-area boxes are omitted.
+    public static func groups(in elements: [LocalPerceptionTextElement]) -> [[Int]] {
+        let eligible = elements.enumerated()
+            .filter { index, element in
+                !element.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && element.confidence >= 0.12
+                    && element.x.isFinite && element.y.isFinite
+                    && element.width.isFinite && element.height.isFinite
+                    && element.width > 0 && element.height > 0
+            }
+            .sorted {
+                if $0.element.centerY != $1.element.centerY {
+                    return $0.element.centerY < $1.element.centerY
+                }
+                if $0.element.x != $1.element.x { return $0.element.x < $1.element.x }
+                return $0.offset < $1.offset
+            }
+
+        guard !eligible.isEmpty else { return [] }
+
+        var rows: [Row] = []
+        for item in eligible {
+            let centerY = item.element.centerY
+            let matches = rows.indices.compactMap { rowIndex -> (index: Int, distance: Double)? in
+                let row = rows[rowIndex]
+                let tolerance = max(3, min(item.element.height, row.averageHeight(in: elements)) * 0.48)
+                let distance = abs(centerY - row.centerY(in: elements))
+                guard distance <= tolerance else { return nil }
+                return (rowIndex, distance)
+            }.sorted { $0.distance < $1.distance }
+
+            if let first = matches.first,
+               matches.count == 1 || first.distance + 1 < matches[1].distance {
+                rows[first.index].indices.append(item.offset)
+            } else {
+                rows.append(Row(indices: [item.offset]))
+            }
+        }
+
+        for index in rows.indices {
+            rows[index].indices.sort {
+                if elements[$0].x != elements[$1].x { return elements[$0].x < elements[$1].x }
+                return $0 < $1
+            }
+        }
+        return rows.sorted {
+            let leftCenterY = $0.centerY(in: elements)
+            let rightCenterY = $1.centerY(in: elements)
+            if leftCenterY != rightCenterY { return leftCenterY < rightCenterY }
+            return elements[$0.indices[0]].x < elements[$1.indices[0]].x
+        }.map(\.indices)
+    }
+}
+
 public enum LocalFeedIdentity {
     /// Returns a bounded semantic identity for a short-video/feed item. Unlike a screenshot hash,
     /// this intentionally ignores the continuously changing video pixels and relies on stable AX/OCR

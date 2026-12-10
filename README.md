@@ -68,6 +68,7 @@ Phase 1 focuses on a native Agent Core, capability-aware phone intelligence, str
 - Important-file transactions with diff, approval, backup, TOCTOU revalidation, atomic replacement, postcondition verification, audit and rollback.
 - Untrusted tool-output envelope to keep file/web/IPA/app text as data rather than agent instructions.
 - GUI automation protocol (`openApp`, tree, screenshot, tap, type, scroll, swipe, verify) with an unavailable backend by default until a real backend proves readiness.
+- General cross-App phone tasks use the same capability-aware planner: current AX/OCR and bounded read-only local data/document tools are selected from the request, OCR exposes same-row element indices for field/value association, and App-specific aliases remain hints rather than required routes.
 - ios_system dynamic adapter for `advanced.shell` only when the symbol is actually present.
 - Swift Package unit tests and XcodeGen iOS project.
 - GitHub Actions macOS workflow for package tests, simulator build, unsigned device build, IPA verification and artifact upload.
