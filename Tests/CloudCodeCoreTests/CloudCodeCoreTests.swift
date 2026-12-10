@@ -9162,9 +9162,11 @@ private actor TreeFailureScreenshotSwipeProvider: ProviderStreaming {
     ) -> AsyncThrowingStream<ProviderEvent, Error> {
         AsyncThrowingStream { continuation in
             Task {
-                await self.record(messages)
-                let completedTools = messages.filter { $0.role == .tool }.count
-                switch completedTools {
+                // Script this mock by provider invocation, not the tool messages retained in the
+                // request context. Harness compaction is allowed to prune historical tool turns;
+                // that must not make a test provider replay its first planned action indefinitely.
+                let invocation = await self.record(messages)
+                switch invocation {
                 case 0:
                     continuation.yield(.toolCall(id: "tree-fail", name: "gui_tree", argumentsJSON: "{}"))
                 case 1:
@@ -9186,8 +9188,9 @@ private actor TreeFailureScreenshotSwipeProvider: ProviderStreaming {
         }
     }
 
-    private func record(_ messages: [ChatMessage]) {
+    private func record(_ messages: [ChatMessage]) -> Int {
         recorded.append(Snapshot(messages: messages))
+        return recorded.count - 1
     }
 }
 
