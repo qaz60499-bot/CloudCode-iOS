@@ -531,6 +531,17 @@ public enum ProviderSelectionResolver {
             model: selectedModel
         )
     }
+
+    /// Builds a selection for one explicitly imported provider without falling back to another route.
+    public static func importedProviderSelection(providerID: String, profiles: [ProviderProfile]) -> ProviderSelectionState? {
+        guard let profile = profiles.first(where: { $0.id == providerID && $0.enabled }),
+              !profile.keySlots.isEmpty else {
+            return nil
+        }
+        let selection = reconcile(ProviderSelectionState(providerID: providerID), profiles: profiles)
+        guard selection.providerID == providerID, !selection.keySlotID.isEmpty else { return nil }
+        return selection
+    }
 }
 
 public enum ProviderCheckpointConfigurationError: Error, Equatable, CustomStringConvertible {

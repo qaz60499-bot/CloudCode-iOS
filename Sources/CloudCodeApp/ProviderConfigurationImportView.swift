@@ -12,6 +12,8 @@ struct ProviderConfigurationImportView: View {
     @State private var showFileImporter = false
     @State private var cameFromClipboard = false
     @State private var importing = false
+    @State private var verifyingProviderID: String?
+    @State private var importedProviderIDs: [String] = []
     @State private var message: String?
 
     var body: some View {
@@ -56,6 +58,35 @@ struct ProviderConfigurationImportView: View {
                             .disabled(importing || model.isProviderKeyMutationInFlight)
                         if importing { ProgressView("正在保存并回验…") }
                         Text("Key 仅写入本机 Keychain，模型能力先标记为待验证。文件导入后请自行删除原始配置；粘贴导入成功后仅清除仍为本次配置的剪贴板内容。")
+                            .font(.footnote)
+                    }
+                }
+                if !importedProviderIDs.isEmpty {
+                    Section("导入后：切换并验证") {
+                        ForEach(importedProviderIDs, id: \.self) { providerID in
+                            let displayName = model.providerProfiles.first(where: { $0.id == providerID })?.displayName ?? providerID
+                            Button {
+                                guard verifyingProviderID == nil else { return }
+                                verifyingProviderID = providerID
+                                Task { @MainActor in
+                                    defer { verifyingProviderID = nil }
+                                    if await model.selectImportedProviderAndVerify(providerID) {
+                                        message = "\(displayName) 已切换；Key 和上游模型验证通过。"
+                                    } else {
+                                        message = model.providerKeyCheckMessage ?? "\(displayName) 已切换，但验证未通过。"
+                                    }
+                                }
+                            } label: {
+                                if verifyingProviderID == providerID {
+                                    Label("正在验证 \(displayName)…", systemImage: "hourglass")
+                                } else {
+                                    Label("切换到 \(displayName) 并验证", systemImage: "checkmark.shield")
+                                }
+                            }
+                            .disabled(importing || verifyingProviderID != nil || model.isProviderKeyMutationInFlight)
+                            .accessibilityIdentifier("ImportedProviderAction.\(providerID)")
+                        }
+                        Text("选择后会切换当前请求路由，并读取已导入 Key、检查上游与模型兼容性。")
                             .font(.footnote)
                     }
                 }
@@ -124,7 +155,8 @@ struct ProviderConfigurationImportView: View {
                     UIPasteboard.general.items = []
                 }
                 plan = nil
-                message = "配置已导入。请在厂商列表选择它，再检查 Key 和刷新模型目录。"
+                importedProviderIDs = pending.summaries.map(\.id)
+                message = "配置已导入。选择一个厂商即可切换当前路由并验证。"
             } else {
                 message = model.lastError ?? "导入失败，未确认保存。"
             }

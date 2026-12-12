@@ -1176,8 +1176,17 @@ public final class CloudCodeViewModel: ObservableObject {
         providerFailureSessionIDs.contains(session.id)
     }
 
+    public var currentTaskFailureMessage: String? {
+        sessionErrors[session.id]
+    }
+
     public var canRetryCurrentProviderFailure: Bool {
         retryableProviderFailureSessionIDs.contains(session.id) && !isCurrentSessionRunning
+    }
+
+    public var canRetryCurrentTaskFailure: Bool {
+        guard !isCurrentSessionRunning else { return false }
+        return canRetryCurrentProviderFailure || interruptedTasks.contains { $0.sessionID == session.id }
     }
 
     public var streamingAssistantMessageID: UUID? {
@@ -1341,6 +1350,39 @@ public final class CloudCodeViewModel: ObservableObject {
             guard let self else { return }
             _ = await self.refreshSelectedProviderModelCatalog(showStatus: false)
         }
+    }
+
+    /// Switches to the explicitly chosen imported provider, then checks its Key and live model metadata.
+    /// This does not send a chat task.
+    @discardableResult
+    public func selectImportedProviderAndVerify(_ providerID: String) async -> Bool {
+        guard !isProviderConfigurationImportInFlight else {
+            let message = "厂商配置仍在导入，请稍后再试。"
+            providerKeyCheckMessage = message
+            lastError = message
+            return false
+        }
+        guard runningSessionIDs.isEmpty else {
+            let message = "请等待当前任务结束，再切换并验证厂商。"
+            providerKeyCheckMessage = message
+            lastError = message
+            return false
+        }
+        guard let selection = ProviderSelectionResolver.importedProviderSelection(
+            providerID: providerID,
+            profiles: providerProfiles
+        ) else {
+            let message = "找不到可用于验证的导入厂商或 Key 槽位，请重新读取配置。"
+            providerKeyCheckMessage = message
+            lastError = message
+            return false
+        }
+
+        providerKeyCheckMessage = nil
+        lastError = nil
+        selectedProviderBackend = .network
+        applySelection(selection)
+        return await verifySelectedKeyPresence()
     }
 
     public func selectKey(_ keySlotID: String) {
@@ -1824,6 +1866,29 @@ public final class CloudCodeViewModel: ObservableObject {
             resumeTask(checkpoint)
         }
     }
+
+    public func retryCurrentTaskFailure() {
+        guard canRetryCurrentTaskFailure else { return }
+        if canRetryCurrentProviderFailure {
+            retryCurrentProviderFailure()
+            return
+        }
+        guard let checkpoint = interruptedTasks
+            .filter({ $0.sessionID == session.id })
+            .max(by: { $0.updatedAt < $1.updatedAt }) else { return }
+        sessionErrors.removeValue(forKey: session.id)
+        lastError = nil
+        resumeTask(checkpoint)
+    }
+
+#if DEBUG
+    public func seedTaskFailureForUITests(retryable: Bool = false) {
+        let message = "UI 测试任务失败：请查看任务检查点。"
+        sessionErrors[session.id] = message
+        if retryable { retryableProviderFailureSessionIDs.insert(session.id) }
+        lastError = message
+    }
+#endif
 
     public func importChatDocument(from sourceURL: URL, mimeType: String) async throws -> ImportedChatDocument {
         let gainedSecurityScope = sourceURL.startAccessingSecurityScopedResource()

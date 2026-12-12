@@ -82,6 +82,7 @@ targets:
         link: false
         embed: false
     info:
+      path: build/CloudCode-Info.plist
       properties:
         CFBundleURLTypes:
           - CFBundleURLName: com.cloudcode.ios

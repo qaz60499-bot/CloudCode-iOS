@@ -39,6 +39,13 @@ private enum AskCloudCodeIntentError: Error, LocalizedError {
     case sharedContainerUnavailable
 
     var errorDescription: String? {
-        "Cloud Code 的共享请求通道不可用。"
+        switch self {
+        case .sharedContainerUnavailable:
+            return "Cloud Code 的共享请求通道不可用，请打开 Cloud Code 后重试。"
+        }
+    }
+
+    var recoverySuggestion: String? {
+        "确认 Cloud Code 已安装并能正常打开，然后重新运行这个快捷指令。"
     }
 }

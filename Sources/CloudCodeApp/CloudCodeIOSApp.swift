@@ -48,16 +48,36 @@ private final class CloudCodeAppLauncher: ObservableObject {
     @Published private(set) var model: CloudCodeViewModel?
     private var didStart = false
     private var pendingSiriRequest: String?
+    private var pendingSiriFailure: String?
 
     func handleOpenURL(_ url: URL) {
-        guard let defaults = UserDefaults(suiteName: CloudCodeShareInboxStore.appGroupIdentifier) else { return }
-        let inbox = SiriRequestHandoffStore(defaults: defaults)
-        guard let request = inbox.consume(from: url) else { return }
-        guard let model else {
-            pendingSiriRequest = request
+        guard let defaults = UserDefaults(suiteName: CloudCodeShareInboxStore.appGroupIdentifier) else {
+            presentSiriHandoffFailure("Cloud Code 的共享请求通道不可用；Siri 请求未执行，请重新运行快捷指令。")
             return
         }
-        model.sendSiriRequest(request)
+        let inbox = SiriRequestHandoffStore(defaults: defaults)
+        switch inbox.consumeResult(from: url) {
+        case .ignored:
+            return
+        case .invalidOrMissingTicket:
+            presentSiriHandoffFailure("Siri 请求票据无效或已丢失，请重新运行快捷指令。")
+        case .expired:
+            presentSiriHandoffFailure("Siri 请求已过期，尚未执行；请重新运行快捷指令。")
+        case .request(let request):
+            guard let model else {
+                pendingSiriRequest = request
+                return
+            }
+            model.sendSiriRequest(request)
+        }
+    }
+
+    private func presentSiriHandoffFailure(_ message: String) {
+        if let model {
+            model.lastError = message
+        } else {
+            pendingSiriFailure = message
+        }
     }
 
     func startIfNeeded() {
@@ -85,10 +105,21 @@ private final class CloudCodeAppLauncher: ObservableObject {
                 startupRunID: startupRunID
             )
             self.model = model
+            if let failure = pendingSiriFailure {
+                pendingSiriFailure = nil
+                model.lastError = failure
+            }
             if let request = pendingSiriRequest {
                 pendingSiriRequest = nil
                 model.sendSiriRequest(request)
             }
+#if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--ui-test-task-failure") {
+                model.seedTaskFailureForUITests(
+                    retryable: ProcessInfo.processInfo.arguments.contains("--ui-test-retryable-task-failure")
+                )
+            }
+#endif
         }
     }
 }

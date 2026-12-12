@@ -1,8 +1,22 @@
 import Foundation
 
-public enum SiriRequestHandoffError: Error, Equatable {
+public enum SiriRequestHandoffError: Error, Equatable, LocalizedError {
     case invalidRequest
     case encodingFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRequest: return "请提供非空且不超过 4,000 个字符的任务内容。"
+        case .encodingFailed: return "Cloud Code 无法暂存这条 Siri 请求，请重试。"
+        }
+    }
+}
+
+public enum SiriRequestHandoffConsumption: Equatable, Sendable {
+    case ignored
+    case invalidOrMissingTicket
+    case expired
+    case request(String)
 }
 
 public struct SiriRequestHandoff: Codable, Equatable, Sendable {
@@ -56,17 +70,29 @@ public struct SiriRequestHandoffStore {
     /// Consumes a handoff only when the URL token matches the staged ticket.
     /// Invalid URLs and guessed tokens leave a legitimate pending request untouched.
     public func consume(from url: URL, at date: Date = Date()) -> String? {
+        guard case .request(let request) = consumeResult(from: url, at: date) else { return nil }
+        return request
+    }
+
+    public func consumeResult(from url: URL, at date: Date = Date()) -> SiriRequestHandoffConsumption {
+        guard Self.isHandoffRoute(url) else { return .ignored }
         guard let token = Self.token(from: url),
               let data = defaults.data(forKey: Self.defaultsKey),
               let handoff = try? JSONDecoder().decode(SiriRequestHandoff.self, from: data),
               handoff.token == token else {
-            return nil
+            return .invalidOrMissingTicket
         }
-
         defaults.removeObject(forKey: Self.defaultsKey)
         defaults.synchronize()
-        guard handoff.isFresh(at: date) else { return nil }
-        return handoff.request
+        guard handoff.isFresh(at: date) else { return .expired }
+        return .request(handoff.request)
+    }
+
+    private static func isHandoffRoute(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return components.scheme?.lowercased() == "cloudcode"
+            && components.host?.lowercased() == "siri"
+            && components.path == "/request"
     }
 
     private static func url(for token: UUID) -> URL? {

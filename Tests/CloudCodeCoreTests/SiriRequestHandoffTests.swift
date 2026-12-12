@@ -31,8 +31,33 @@ final class SiriRequestHandoffTests: XCTestCase {
         let issuedAt = Date(timeIntervalSince1970: 1_800_000_000)
         let url = try store.stage("read-only request", at: issuedAt)
 
-        XCTAssertNil(store.consume(from: url, at: issuedAt.addingTimeInterval(SiriRequestHandoff.lifetime + 1)))
-        XCTAssertNil(store.consume(from: url, at: issuedAt.addingTimeInterval(1)))
+        XCTAssertEqual(
+            store.consumeResult(from: url, at: issuedAt.addingTimeInterval(SiriRequestHandoff.lifetime + 1)),
+            .expired
+        )
+        XCTAssertEqual(store.consumeResult(from: url, at: issuedAt.addingTimeInterval(1)), .invalidOrMissingTicket)
+    }
+
+    func testMalformedTicketIsReportedWithoutConsumingTheLegitimateRequest() throws {
+        let (store, suiteName) = makeStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let validURL = try store.stage("read-only request")
+        var forgedComponents = URLComponents(url: validURL, resolvingAgainstBaseURL: false)!
+        forgedComponents.queryItems = [URLQueryItem(name: "token", value: UUID().uuidString)]
+
+        XCTAssertEqual(store.consumeResult(from: forgedComponents.url!), .invalidOrMissingTicket)
+        XCTAssertEqual(store.consumeResult(from: validURL), .request("read-only request"))
+    }
+
+    func testUnrelatedURLIsIgnoredAndInvalidInputHasVisibleRecoveryText() throws {
+        let (store, suiteName) = makeStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(store.consumeResult(from: URL(string: "https://example.com")!), .ignored)
+        XCTAssertEqual(
+            SiriRequestHandoffError.invalidRequest.errorDescription,
+            "请提供非空且不超过 4,000 个字符的任务内容。"
+        )
     }
 
     func testRejectsEmptyAndOversizedRequests() {

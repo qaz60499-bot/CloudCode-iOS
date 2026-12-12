@@ -201,4 +201,34 @@ final class CloudCodeLaunchUITests: XCTestCase {
             app.terminate()
         }
     }
+
+    func testTaskFailureBannerRemainsVisibleAndOpensTaskStatus() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test-task-failure"]
+        app.launch()
+
+        let bannerTitle = app.staticTexts["Cloud Code 需要处理"]
+        XCTAssertTrue(bannerTitle.waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["TaskFailure.Retry"].exists, "没有安全重试依据时不应显示重试按钮")
+        Thread.sleep(forTimeInterval: 9)
+        XCTAssertTrue(bannerTitle.exists, "任务失败提醒不应在 8 秒后自动消失")
+
+        let viewTasks = app.buttons["TaskFailure.View"]
+        XCTAssertTrue(viewTasks.exists)
+        viewTasks.tap()
+        XCTAssertTrue(app.navigationBars["任务"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["最近任务失败"].exists)
+        XCTAssertTrue(app.staticTexts["UI 测试任务失败：请查看任务检查点。"].exists)
+    }
+
+    func testRetryActionIsVisibleOnlyForRetryableTaskFailure() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test-task-failure", "--ui-test-retryable-task-failure"]
+        app.launch()
+
+        let retry = app.buttons["TaskFailure.Retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 20))
+        retry.tap()
+        XCTAssertTrue(app.staticTexts["没有找到可重试的检查点。"].waitForExistence(timeout: 10))
+    }
 }

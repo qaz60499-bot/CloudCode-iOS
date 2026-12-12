@@ -13,7 +13,6 @@ struct ContentView: View {
     @ObservedObject private var approval: ApprovalCenter
     @State private var selectedTab: RootTab = .chat
     @State private var errorBannerMessage: String?
-    @State private var errorBannerDismissTask: Task<Void, Never>?
 
     init(model: CloudCodeViewModel) {
         self.model = model
@@ -48,9 +47,13 @@ struct ContentView: View {
         }
         .overlay(alignment: .top) {
             if let errorBannerMessage {
-                CloudCodeErrorBanner(message: errorBannerMessage) {
-                    dismissErrorBanner()
-                }
+                CloudCodeErrorBanner(
+                    message: errorBannerMessage,
+                    canRetryTask: model.canRetryCurrentTaskFailure,
+                    onViewTasks: { selectedTab = .tasks },
+                    onRetryTask: { model.retryCurrentTaskFailure() },
+                    dismiss: dismissErrorBanner
+                )
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -59,15 +62,17 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: errorBannerMessage)
         .onChange(of: model.lastError) { value in
-            presentErrorBanner(value)
+            if let value { presentErrorBanner(value) }
+            else { dismissErrorBanner() }
         }
+        .onAppear { presentErrorBanner(model.lastError) }
         .alert("Cloud Code", isPresented: Binding(
             get: { model.lastError != nil && model.hasCurrentProviderFailure },
             set: { if !$0 && model.hasCurrentProviderFailure { model.lastError = nil } }
         )) {
             if model.hasCurrentProviderFailure {
                 if model.canRetryCurrentProviderFailure {
-                    Button("重试") { model.retryCurrentProviderFailure() }
+                    Button("重试") { model.retryCurrentTaskFailure() }
                 } else {
                     Button("查看检查点") {
                         model.lastError = nil
@@ -89,49 +94,55 @@ struct ContentView: View {
         guard let value else { return }
         let message = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
-        errorBannerDismissTask?.cancel()
         errorBannerMessage = message
         if UIApplication.shared.applicationState != .active {
             ErrorNotificationCoordinator.postIfEnabled(message)
         }
-        errorBannerDismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled else { return }
-            errorBannerMessage = nil
-        }
     }
 
     private func dismissErrorBanner() {
-        errorBannerDismissTask?.cancel()
-        errorBannerDismissTask = nil
         errorBannerMessage = nil
     }
 }
 
 private struct CloudCodeErrorBanner: View {
     let message: String
+    let canRetryTask: Bool
+    let onViewTasks: () -> Void
+    let onRetryTask: () -> Void
     let dismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Cloud Code 需要处理")
-                    .font(.subheadline.bold())
-                Text(message)
-                    .font(.caption)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Cloud Code 需要处理")
+                        .font(.subheadline.bold())
+                    Text(message)
+                        .font(.caption)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                Button(action: dismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭错误提醒")
             }
-            Spacer(minLength: 6)
-            Button(action: dismiss) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                Button("查看任务", action: onViewTasks)
+                    .accessibilityIdentifier("TaskFailure.View")
+                if canRetryTask {
+                    Button("重试任务", action: onRetryTask)
+                        .accessibilityIdentifier("TaskFailure.Retry")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭错误提醒")
+            .font(.caption.weight(.semibold))
         }
         .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1222,6 +1233,22 @@ private struct TasksView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let failure = model.currentTaskFailureMessage {
+                    Section("最近任务失败") {
+                        Label("任务执行失败", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(failure)
+                            .font(.footnote)
+                        if model.canRetryCurrentTaskFailure {
+                            Button("重试任务") { model.retryCurrentTaskFailure() }
+                                .buttonStyle(.borderedProminent)
+                        } else {
+                            Text("当前没有可安全重试的检查点。可以查看下方中断任务，或返回对话修正后重试。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section("中断 / 可恢复") {
                     if model.interruptedTasks.isEmpty {
                         Text("暂无中断任务检查点")
