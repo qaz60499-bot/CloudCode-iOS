@@ -643,7 +643,7 @@ jobs:
               raise SystemExit('FAIL: installed-app discovery reintroduced the old 30-second full-rescan TTL')
           if 'run(["probe-uninstall", bundleID], privilege: .root' not in adapters or 'run(["terminate", bundlePath], privilege: .root' not in adapters:
               raise SystemExit('FAIL: destructive/root-required app operations lost root helper gating')
-          for marker in ('run(["probe-ipa-install"], privilege: .root', 'run(["install-ipa", path, bundleID, build], privilege: .root', 'case "ipa.install": return capabilityID == "ipa.install"', 'ipaService.inspect(target, allowedRoot: context.allowedRoot)', '安装后 Bundle ID 与 CFBundleVersion 和 IPA 完全匹配'):
+          for marker in ('run(["probe-ipa-install"], privilege: .root', 'run(["install-ipa", path, bundleID, build], privilege: .root', 'case "ipa.install": return capabilityID == "ipa.install"', 'IPAInstallSnapshot.stage(target, allowedRoot: context.allowedRoot)', 'ipaService.inspect(snapshot.archiveURL', 'try snapshot.verify()', 'installIPA(path: snapshot.archiveURL.path', 'defer { try? snapshot.remove() }', '安装后 Bundle ID 与 CFBundleVersion 和 IPA 完全匹配'):
               if marker not in adapters:
                   raise SystemExit(f'FAIL: TrollStore-backed IPA install/self-update route lost safety marker: {marker}')
           gui_helper = Path('Sources/CloudCodeRootHelper/GUIAutomation.m')

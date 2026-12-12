@@ -536,7 +536,8 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
             }
             return (.unavailable, "Keychain runtime probe failed with OSStatus \(addStatus).")
         }
-        defer { SecItemDelete(query as CFDictionary) }
+        var needsCleanup = true
+        defer { if needsCleanup { SecItemDelete(query as CFDictionary) } }
 
         var readQuery = query
         readQuery[kSecReturnData as String] = true
@@ -546,6 +547,15 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
         guard readStatus == errSecSuccess, let data = result as? Data, data == Data([0x43, 0x43]) else {
             return (.unavailable, "Keychain write succeeded but read-back verification failed with OSStatus \(readStatus).")
         }
+        let deleteStatus = SecItemDelete(query as CFDictionary)
+        guard deleteStatus == errSecSuccess else {
+            return (.unavailable, "Keychain read/write succeeded but temporary-item deletion failed with OSStatus \(deleteStatus).")
+        }
+        let absenceStatus = SecItemCopyMatching(query as CFDictionary, nil)
+        guard absenceStatus == errSecItemNotFound else {
+            return (.unavailable, "Keychain temporary-item deletion could not be verified; OSStatus \(absenceStatus).")
+        }
+        needsCleanup = false
         return (.available, "Verified on this runtime by writing, reading and deleting a temporary item in Cloud Code's own Keychain scope.")
         #else
         return (.unknown, "Security framework is unavailable on this runtime, so Keychain capability cannot be proven.")

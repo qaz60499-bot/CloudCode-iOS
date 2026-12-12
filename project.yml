@@ -81,6 +81,12 @@ targets:
         product: IOSSystemText
         link: false
         embed: false
+    info:
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: com.cloudcode.ios
+            CFBundleURLSchemes:
+              - cloudcode
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cloudcode.ios

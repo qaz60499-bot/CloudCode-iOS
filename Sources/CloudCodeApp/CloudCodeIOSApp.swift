@@ -23,6 +23,9 @@ struct CloudCodeIOSApp: App {
             .onAppear {
                 launcher.startIfNeeded()
             }
+            .onOpenURL { url in
+                launcher.handleOpenURL(url)
+            }
             .onChange(of: scenePhase) { phase in
                 guard let model = launcher.model else { return }
                 switch phase {
@@ -44,6 +47,18 @@ struct CloudCodeIOSApp: App {
 private final class CloudCodeAppLauncher: ObservableObject {
     @Published private(set) var model: CloudCodeViewModel?
     private var didStart = false
+    private var pendingSiriRequest: String?
+
+    func handleOpenURL(_ url: URL) {
+        guard let defaults = UserDefaults(suiteName: CloudCodeShareInboxStore.appGroupIdentifier) else { return }
+        let inbox = SiriRequestHandoffStore(defaults: defaults)
+        guard let request = inbox.consume(from: url) else { return }
+        guard let model else {
+            pendingSiriRequest = request
+            return
+        }
+        model.sendSiriRequest(request)
+    }
 
     func startIfNeeded() {
         guard !didStart else { return }
@@ -65,10 +80,15 @@ private final class CloudCodeAppLauncher: ObservableObject {
             let startupBreadcrumbs = StartupBreadcrumbStore()
             let startupRunID = startupBreadcrumbs.beginRun(initialStage: "app.main.enter")
             startupBreadcrumbs.append(runID: startupRunID, stage: "firstScene.visibleWindow")
-            model = CloudCodeViewModel(
+            let model = CloudCodeViewModel(
                 startupBreadcrumbStore: startupBreadcrumbs,
                 startupRunID: startupRunID
             )
+            self.model = model
+            if let request = pendingSiriRequest {
+                pendingSiriRequest = nil
+                model.sendSiriRequest(request)
+            }
         }
     }
 }

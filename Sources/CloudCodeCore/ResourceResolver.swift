@@ -158,6 +158,9 @@ public actor ResourceResolver {
             }
             let suffix = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let root = URL(fileURLWithPath: basePath, isDirectory: true).standardizedFileURL
+            guard fileManager.directoryExists(at: root) else {
+                throw ResourceResolverError.containerUnavailable(bundleID)
+            }
             let target = (suffix.isEmpty ? root : root.appendingPathComponent(suffix)).standardizedFileURL
             let rootPath = root.path
             let resolved = target.path
