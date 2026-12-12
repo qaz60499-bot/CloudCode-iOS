@@ -7,7 +7,11 @@ struct AskCloudCodeIntent: AppIntent {
     static let description = IntentDescription("把请求交给 Cloud Code 的 Agent，并沿用现有本机工具策略。")
     static var openAppWhenRun: Bool = true
 
-    @Parameter(title: "任务内容", description: "请告诉 Cloud Code 要做什么。")
+    @Parameter(
+        title: "任务内容",
+        description: "请告诉 Cloud Code 要做什么。",
+        requestValueDialog: "请告诉 Cloud Code 你希望执行什么任务。"
+    )
     var request: String
 
     static var parameterSummary: some ParameterSummary {
@@ -28,7 +32,7 @@ struct CloudCodeAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
             intent: AskCloudCodeIntent(),
-            phrases: ["让 \(.applicationName) 执行 \(\.$request)"],
+            phrases: ["让 \(.applicationName) 执行任务"],
             shortTitle: "Cloud Code 任务",
             systemImageName: "waveform"
         )
