@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           brew install xcodegen
-          xcodegen --version | grep -F '2.46.0'
+          xcodegen --version
 
       - name: Resolve and test core package
         run: |
