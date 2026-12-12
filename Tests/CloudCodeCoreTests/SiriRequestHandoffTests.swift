@@ -38,6 +38,31 @@ final class SiriRequestHandoffTests: XCTestCase {
         XCTAssertEqual(store.consumeResult(from: url, at: issuedAt.addingTimeInterval(1)), .invalidOrMissingTicket)
     }
 
+    func testPendingHandoffCanBeConsumedWithoutOpeningURLAndOnlyOnce() throws {
+        let (store, suiteName) = makeStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let issuedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        _ = try store.stage("shortcut request", at: issuedAt)
+
+        XCTAssertEqual(store.consumePendingResult(at: issuedAt.addingTimeInterval(1)), .request("shortcut request"))
+        XCTAssertNil(store.consumePendingResult(at: issuedAt.addingTimeInterval(2)))
+    }
+
+    func testExpiredPendingHandoffIsReportedAndConsumed() throws {
+        let (store, suiteName) = makeStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let issuedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        _ = try store.stage("shortcut request", at: issuedAt)
+
+        XCTAssertEqual(
+            store.consumePendingResult(at: issuedAt.addingTimeInterval(SiriRequestHandoff.lifetime + 1)),
+            .expired
+        )
+        XCTAssertNil(store.consumePendingResult(at: issuedAt.addingTimeInterval(1)))
+    }
+
     func testMalformedTicketIsReportedWithoutConsumingTheLegitimateRequest() throws {
         let (store, suiteName) = makeStore()
         defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }

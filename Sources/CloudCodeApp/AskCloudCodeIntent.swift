@@ -19,8 +19,8 @@ struct AskCloudCodeIntent: AppIntent {
             throw AskCloudCodeIntentError.sharedContainerUnavailable
         }
         let inbox = SiriRequestHandoffStore(defaults: defaults)
-        let url = try inbox.stage(request)
-        return .result(opensIntent: OpenURLIntent(url))
+        _ = try inbox.stage(request)
+        return .result()
     }
 }
 

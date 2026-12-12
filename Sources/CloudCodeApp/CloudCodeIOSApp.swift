@@ -27,14 +27,14 @@ struct CloudCodeIOSApp: App {
                 launcher.handleOpenURL(url)
             }
             .onChange(of: scenePhase) { phase in
-                guard let model = launcher.model else { return }
                 switch phase {
                 case .background:
-                    model.suspendForBackground()
+                    launcher.model?.suspendForBackground()
                 case .active:
-                    model.refreshAfterForeground()
+                    launcher.handleAppActivation()
+                    launcher.model?.refreshAfterForeground()
                 case .inactive:
-                    model.prepareForBackgroundTransition()
+                    launcher.model?.prepareForBackgroundTransition()
                 @unknown default:
                     break
                 }
@@ -49,6 +49,11 @@ private final class CloudCodeAppLauncher: ObservableObject {
     private var didStart = false
     private var pendingSiriRequest: String?
     private var pendingSiriFailure: String?
+    private var siriHandoffPollTask: Task<Void, Never>?
+
+    func handleAppActivation() {
+        pollForPendingSiriHandoff()
+    }
 
     func handleOpenURL(_ url: URL) {
         guard let defaults = UserDefaults(suiteName: CloudCodeShareInboxStore.appGroupIdentifier) else {
@@ -113,6 +118,7 @@ private final class CloudCodeAppLauncher: ObservableObject {
                 pendingSiriRequest = nil
                 model.sendSiriRequest(request)
             }
+            pollForPendingSiriHandoff()
 #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--ui-test-task-failure") {
                 model.seedTaskFailureForUITests(
@@ -121,5 +127,49 @@ private final class CloudCodeAppLauncher: ObservableObject {
             }
 #endif
         }
+    }
+
+    private func pollForPendingSiriHandoff() {
+        siriHandoffPollTask?.cancel()
+        siriHandoffPollTask = Task { @MainActor [weak self] in
+            for _ in 0..<24 {
+                guard let self, !Task.isCancelled else { return }
+                if self.consumePendingSiriHandoff() {
+                    self.siriHandoffPollTask = nil
+                    return
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                } catch {
+                    return
+                }
+            }
+            self?.siriHandoffPollTask = nil
+        }
+    }
+
+    /// App Shortcuts open the app before running on iOS 16, so the ticket may be staged
+    /// just after the initial activation callback. Poll briefly and consume it only once.
+    private func consumePendingSiriHandoff() -> Bool {
+        guard let defaults = UserDefaults(suiteName: CloudCodeShareInboxStore.appGroupIdentifier) else {
+            return false
+        }
+        let inbox = SiriRequestHandoffStore(defaults: defaults)
+        guard let result = inbox.consumePendingResult() else { return false }
+        switch result {
+        case .ignored:
+            return true
+        case .invalidOrMissingTicket:
+            presentSiriHandoffFailure("Siri 请求票据无效或已丢失，请重新运行快捷指令。")
+        case .expired:
+            presentSiriHandoffFailure("Siri 请求已过期，尚未执行；请重新运行快捷指令。")
+        case .request(let request):
+            if let model {
+                model.sendSiriRequest(request)
+            } else {
+                pendingSiriRequest = request
+            }
+        }
+        return true
     }
 }

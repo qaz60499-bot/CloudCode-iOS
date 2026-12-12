@@ -82,6 +82,22 @@ public struct SiriRequestHandoffStore {
               handoff.token == token else {
             return .invalidOrMissingTicket
         }
+        return consume(handoff, at: date)
+    }
+
+    /// Consumes the staged handoff when the app was opened directly by an App Shortcut.
+    /// Returns nil when no request is pending so the app can briefly poll during activation.
+    public func consumePendingResult(at date: Date = Date()) -> SiriRequestHandoffConsumption? {
+        guard let data = defaults.data(forKey: Self.defaultsKey) else { return nil }
+        guard let handoff = try? JSONDecoder().decode(SiriRequestHandoff.self, from: data) else {
+            defaults.removeObject(forKey: Self.defaultsKey)
+            defaults.synchronize()
+            return .invalidOrMissingTicket
+        }
+        return consume(handoff, at: date)
+    }
+
+    private func consume(_ handoff: SiriRequestHandoff, at date: Date) -> SiriRequestHandoffConsumption {
         defaults.removeObject(forKey: Self.defaultsKey)
         defaults.synchronize()
         guard handoff.isFresh(at: date) else { return .expired }
