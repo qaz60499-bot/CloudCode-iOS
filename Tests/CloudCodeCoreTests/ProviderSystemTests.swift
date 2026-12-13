@@ -1928,6 +1928,108 @@ final class ProviderProtocolClientTests: XCTestCase {
         XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://example.com/v1/responses")
     }
 
+    func testResponsesStreamCancellationStopsUnderlyingURLRequest() async throws {
+        let tokenReceived = expectation(description: "provider token received before cancellation")
+        let requestStopped = expectation(description: "underlying URL request stopped after cancellation")
+        ProviderCancellationURLProtocol.install(stopLoadingExpectation: requestStopped)
+
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [ProviderCancellationURLProtocol.self]
+        sessionConfiguration.timeoutIntervalForRequest = 10
+        sessionConfiguration.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: sessionConfiguration)
+        let client = OpenAIResponsesProviderClient(
+            session: session,
+            retryPolicy: RetryPolicy(maxAttempts: 1, initialDelayNanoseconds: 0)
+        )
+        let configuration = ProviderConfiguration(
+            name: "Responses",
+            baseURL: URL(string: "https://example.com/v1")!,
+            model: "gpt-test",
+            apiKeyReference: "key",
+            protocolName: ProviderProtocol.openAIResponses.rawValue,
+            authModeName: ProviderAuthMode.bearer.rawValue
+        )
+        let consumer = Task {
+            do {
+                for try await event in client.stream(
+                    configuration: configuration,
+                    apiKey: "secret",
+                    messages: [ChatMessage(role: .user, content: "hi")],
+                    tools: []
+                ) {
+                    if event == .token("ready") {
+                        tokenReceived.fulfill()
+                    }
+                }
+            } catch {}
+        }
+        defer {
+            consumer.cancel()
+            session.invalidateAndCancel()
+            ProviderCancellationURLProtocol.reset()
+        }
+
+        await fulfillment(of: [tokenReceived], timeout: 3)
+        consumer.cancel()
+        await fulfillment(of: [requestStopped], timeout: 3)
+        _ = await consumer.result
+    }
+
+    func testRateLimitWithOpenErrorBodyFinishesAndCancelsTransport() async throws {
+        let requestStopped = expectation(description: "open 429 response is cancelled after bounded body read")
+        let requestFinished = expectation(description: "rate limit is surfaced")
+        ProviderStalledHTTPErrorURLProtocol.install(stopLoadingExpectation: requestStopped)
+        let configuration = ProviderConfiguration(name: "Responses", baseURL: URL(string: "https://example.com/v1")!, model: "gpt-test", apiKeyReference: "key", protocolName: ProviderProtocol.openAIResponses.rawValue, authModeName: ProviderAuthMode.bearer.rawValue)
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [ProviderStalledHTTPErrorURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        let client = OpenAIResponsesProviderClient(session: session, retryPolicy: RetryPolicy(maxAttempts: 1, initialDelayNanoseconds: 0))
+        let consumer = Task {
+            do {
+                for try await _ in client.stream(configuration: configuration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+                XCTFail("HTTP 429 must finish with a rate-limit error")
+            } catch {
+                XCTAssertEqual(error as? ProviderError, .rateLimited)
+            }
+            requestFinished.fulfill()
+        }
+        defer {
+            consumer.cancel()
+            session.invalidateAndCancel()
+            ProviderStalledHTTPErrorURLProtocol.reset()
+        }
+        await fulfillment(of: [requestFinished, requestStopped], timeout: 5)
+        _ = await consumer.result
+    }
+
+    func testOversizedRateLimitBodyCancelsTransportAtBodyLimit() async throws {
+        let requestStopped = expectation(description: "oversized 429 response is cancelled at the body limit")
+        let requestFinished = expectation(description: "rate limit is surfaced")
+        ProviderOversizedHTTPErrorURLProtocol.install(stopLoadingExpectation: requestStopped)
+        let configuration = ProviderConfiguration(name: "Responses", baseURL: URL(string: "https://example.com/v1")!, model: "gpt-test", apiKeyReference: "key", protocolName: ProviderProtocol.openAIResponses.rawValue, authModeName: ProviderAuthMode.bearer.rawValue)
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [ProviderOversizedHTTPErrorURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        let client = OpenAIResponsesProviderClient(session: session, retryPolicy: RetryPolicy(maxAttempts: 1, initialDelayNanoseconds: 0))
+        let consumer = Task {
+            do {
+                for try await _ in client.stream(configuration: configuration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+                XCTFail("HTTP 429 must finish with a rate-limit error")
+            } catch {
+                XCTAssertEqual(error as? ProviderError, .rateLimited)
+            }
+            requestFinished.fulfill()
+        }
+        defer {
+            consumer.cancel()
+            session.invalidateAndCancel()
+            ProviderOversizedHTTPErrorURLProtocol.reset()
+        }
+        await fulfillment(of: [requestFinished, requestStopped], timeout: 5)
+        _ = await consumer.result
+    }
+
     func testResponsesFailureEventPreservesUpstreamDetailAsProtocolIncompatibility() async throws {
         let body = Data("""
         data: {"type":"response.failed","response":{"status":"failed","error":{"code":"unsupported_stream","message":"responses streaming is not available for this model"}}}
@@ -3953,6 +4055,138 @@ private final class ProviderGatewayRecoveryURLProtocol: URLProtocol, @unchecked 
     }
 
     override func stopLoading() {}
+}
+
+private final class ProviderCancellationURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var stopLoadingExpectation: XCTestExpectation?
+
+    static func install(stopLoadingExpectation: XCTestExpectation) {
+        lock.lock()
+        self.stopLoadingExpectation = stopLoadingExpectation
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stopLoadingExpectation = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(
+            self,
+            didLoad: Data("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ready\"}\n\n".utf8)
+        )
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        let expectation = Self.stopLoadingExpectation
+        Self.stopLoadingExpectation = nil
+        Self.lock.unlock()
+        expectation?.fulfill()
+    }
+}
+
+private final class ProviderStalledHTTPErrorURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var stopLoadingExpectation: XCTestExpectation?
+
+    static func install(stopLoadingExpectation: XCTestExpectation) {
+        lock.lock()
+        self.stopLoadingExpectation = stopLoadingExpectation
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stopLoadingExpectation = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: 429,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{\"error\":\"too many requests\"}".utf8))
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        let expectation = Self.stopLoadingExpectation
+        Self.stopLoadingExpectation = nil
+        Self.lock.unlock()
+        expectation?.fulfill()
+    }
+}
+
+private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var stopLoadingExpectation: XCTestExpectation?
+
+    static func install(stopLoadingExpectation: XCTestExpectation) {
+        lock.lock()
+        self.stopLoadingExpectation = stopLoadingExpectation
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stopLoadingExpectation = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: 429,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "Content-Length": "524288"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 0x78, count: 524_288))
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        let expectation = Self.stopLoadingExpectation
+        Self.stopLoadingExpectation = nil
+        Self.lock.unlock()
+        expectation?.fulfill()
+    }
 }
 
 private final class ProviderTestURLProtocol: URLProtocol, @unchecked Sendable {

@@ -155,11 +155,16 @@ private final class ProviderSameOriginRedirectDelegate: NSObject, URLSessionTask
 }
 
 private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let maximumErrorResponseBodyBytes = 262_144
     private let configuration: URLSessionConfiguration
     private let request: URLRequest
     private let lock = NSLock()
     private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
     private var responseResolved = false
+    private var responseStatusCode: Int?
+    private var errorResponseBody = Data()
+    private var errorResponseBodyResolved = false
+    private var errorResponseBodyContinuation: CheckedContinuation<Data, Never>?
     private var lineBuffer = Data()
     private var receivedBodyData = false
     private var task: URLSessionDataTask?
@@ -182,6 +187,10 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
         self.lineStream = pair.0
         self.lineContinuation = pair.1
         super.init()
+        lineContinuation.onTermination = { [weak self] termination in
+            guard case .cancelled = termination else { return }
+            self?.cancel()
+        }
     }
 
     func start() async throws -> (HTTPURLResponse, AsyncThrowingStream<String, Error>) {
@@ -209,7 +218,39 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
         return receivedBodyData
     }
 
-    private func cancel() {
+    fileprivate func boundedErrorResponseBody(timeoutNanoseconds: UInt64) async -> Data {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                guard let statusCode = responseStatusCode, !(200..<300).contains(statusCode) else {
+                    lock.unlock()
+                    continuation.resume(returning: Data())
+                    return
+                }
+                if errorResponseBodyResolved {
+                    let body = errorResponseBody
+                    lock.unlock()
+                    continuation.resume(returning: body)
+                    return
+                }
+                errorResponseBodyContinuation = continuation
+                lock.unlock()
+
+                Task { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    } catch {
+                        return
+                    }
+                    self?.finishErrorResponseBody(cancelTransport: true)
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.finishErrorResponseBody(cancelTransport: true)
+        }
+    }
+
+    func cancel() {
         lock.lock()
         let activeTask = task
         let session = ownedSession
@@ -229,6 +270,24 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
         responseContinuation = nil
         lock.unlock()
         continuation?.resume(with: result)
+    }
+
+    private func finishErrorResponseBody(cancelTransport: Bool) {
+        lock.lock()
+        guard let statusCode = responseStatusCode,
+              !(200..<300).contains(statusCode),
+              !errorResponseBodyResolved else {
+            lock.unlock()
+            return
+        }
+        errorResponseBodyResolved = true
+        let body = errorResponseBody
+        let continuation = errorResponseBodyContinuation
+        errorResponseBodyContinuation = nil
+        let activeTask = cancelTransport ? task : nil
+        lock.unlock()
+        continuation?.resume(returning: body)
+        activeTask?.cancel()
     }
 
     func urlSession(
@@ -258,6 +317,9 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
             completionHandler(.cancel)
             return
         }
+        lock.lock()
+        responseStatusCode = http.statusCode
+        lock.unlock()
         resolveResponse(.success(http))
         completionHandler(.allow)
     }
@@ -266,6 +328,17 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
         guard !data.isEmpty else { return }
         lock.lock()
         receivedBodyData = true
+        let isErrorResponse = responseStatusCode.map { !(200..<300).contains($0) } ?? false
+        if isErrorResponse {
+            let remaining = Self.maximumErrorResponseBodyBytes - errorResponseBody.count
+            errorResponseBody.append(contentsOf: data.prefix(max(0, remaining)))
+            let reachedLimit = errorResponseBody.count >= Self.maximumErrorResponseBodyBytes
+            lock.unlock()
+            if reachedLimit {
+                finishErrorResponseBody(cancelTransport: true)
+            }
+            return
+        }
         lock.unlock()
         lineBuffer.append(data)
         if lineBuffer.count > 1_048_576 && !lineBuffer.contains(0x0A) {
@@ -287,7 +360,12 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if !lineBuffer.isEmpty {
+        lock.lock()
+        let isErrorResponse = responseStatusCode.map { !(200..<300).contains($0) } ?? false
+        lock.unlock()
+        if isErrorResponse {
+            finishErrorResponseBody(cancelTransport: false)
+        } else if !lineBuffer.isEmpty {
             var trailing = lineBuffer
             lineBuffer.removeAll(keepingCapacity: false)
             if trailing.last == 0x0D { trailing.removeLast() }
@@ -1064,8 +1142,10 @@ private extension ProviderRequestBuilding {
                     }
                 }
                 while attempt <= retryPolicy.maxAttempts {
+                    continuation.yield(.status("正在发起第 \(attempt)/\(retryPolicy.maxAttempts) 次厂商请求。"))
                     var responseStarted = false
                     var successfulStreamEstablished = false
+                    var retryAfter: ProviderRetryAfter?
                     var transport: ProviderStreamingTransport?
                     var endpoint = (configuration.baseURL.host ?? "") + configuration.baseURL.path
                     do {
@@ -1113,6 +1193,7 @@ private extension ProviderRequestBuilding {
                         )
                         let attemptTransport = ProviderStreamingTransport(configuration: session.configuration, request: request)
                         transport = attemptTransport
+                        defer { attemptTransport.cancel() }
                         let (http, lines) = try await attemptTransport.start()
                         try? await diagnosticLogger?.log(
                             level: (200..<300).contains(http.statusCode) ? .info : .warning,
@@ -1132,18 +1213,11 @@ private extension ProviderRequestBuilding {
                             ]
                         )
                         if !(200..<300).contains(http.statusCode) {
-                            var body = Data()
-                            do {
-                                for try await line in lines {
-                                    if body.count < 262_144 {
-                                        body.append(Data(line.utf8))
-                                        body.append(0x0A)
-                                    }
-                                }
-                            } catch {
-                                // HTTP status is authoritative for classification; a truncated
-                                // error body must not turn a known 4xx/5xx into a transport replay.
-                            }
+                            retryAfter = providerRetryAfter(from: http)
+                            let body = await attemptTransport.boundedErrorResponseBody(
+                                timeoutNanoseconds: 2_000_000_000
+                            )
+                            attemptTransport.cancel()
                             if !didDropAgentRouterImagesForCompatibility,
                                ProviderCompatibilityClassifier.shouldRetryAgentRouterWithoutImageAttachments(
                                    providerID: configuration.providerID,
@@ -1320,8 +1394,12 @@ private extension ProviderRequestBuilding {
                             && !bodyBlocksReplay
                             && attempt < retryPolicy.maxAttempts
                             && retryableBeforeOutput
+                            && !(retryAfter?.exceedsAutomaticLimit ?? false)
                             && (!successfulStreamEstablished || replaySafeAfterHTTPResponse)
                         guard mayReplay else {
+                            if retryAfter?.exceedsAutomaticLimit == true {
+                                continuation.yield(.status("厂商要求的等待超过自动重试上限；为避免过早重复请求，已停止本轮自动重试。"))
+                            }
                             try? await diagnosticLogger?.log(
                                 level: .error,
                                 subsystem: "provider",
@@ -1348,7 +1426,7 @@ private extension ProviderRequestBuilding {
                         let shift = UInt64(min(max(attempt - 1, 0), 8))
                         let multiplier = UInt64(1) << shift
                         let (delay, overflow) = retryPolicy.initialDelayNanoseconds.multipliedReportingOverflow(by: multiplier)
-                        let retryDelay = overflow ? UInt64.max / 4 : delay
+                        let retryDelay = max(overflow ? UInt64.max / 4 : delay, retryAfter?.delayNanoseconds ?? 0)
                         try? await diagnosticLogger?.log(
                             level: .warning,
                             subsystem: "provider",
@@ -1403,6 +1481,37 @@ private extension ProviderRequestBuilding {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+}
+
+private struct ProviderRetryAfter {
+    let delayNanoseconds: UInt64
+    let exceedsAutomaticLimit: Bool
+}
+
+private func providerRetryAfter(from response: HTTPURLResponse, now: Date = Date()) -> ProviderRetryAfter? {
+    guard let rawValue = response.value(forHTTPHeaderField: "Retry-After")?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawValue.isEmpty else {
+        return nil
+    }
+
+    let requestedSeconds: TimeInterval
+    if let seconds = TimeInterval(rawValue), seconds.isFinite, seconds >= 0 {
+        requestedSeconds = seconds
+    } else {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: rawValue) else { return nil }
+        requestedSeconds = max(0, date.timeIntervalSince(now))
+    }
+
+    let automaticLimitSeconds: TimeInterval = 30
+    return ProviderRetryAfter(
+        delayNanoseconds: UInt64(min(requestedSeconds, automaticLimitSeconds) * 1_000_000_000),
+        exceedsAutomaticLimit: requestedSeconds > automaticLimitSeconds
+    )
 }
 
 private func providerPayload(from line: String) -> String? {
