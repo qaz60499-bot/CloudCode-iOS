@@ -1066,7 +1066,7 @@ jobs:
                   raise SystemExit(f'FAIL: chat bottom-navigation behavior missing: {marker}')
 
           app_entry = Path('Sources/CloudCodeApp/CloudCodeIOSApp.swift').read_text(encoding='utf-8')
-          for marker in ('app.main.enter', 'firstScene.visibleWindow', 'case .inactive:', 'model.prepareForBackgroundTransition()'):
+          for marker in ('app.main.enter', 'firstScene.visibleWindow', 'case .inactive:', 'launcher.model?.prepareForBackgroundTransition()'):
               if marker not in app_entry:
                   raise SystemExit(f'FAIL: app lifecycle/startup marker missing: {marker}')
           if 'Task.sleep(nanoseconds: 450_000_000)' not in app_entry:
