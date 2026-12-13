@@ -1623,6 +1623,7 @@ public struct OpenAICompatibleProviderClient: ProviderStreaming, Sendable, Provi
 
                 if let finishReason = choice["finish_reason"] as? String, !finishReason.isEmpty {
                     terminal = true
+                    break
                 }
             }
         } catch is CancellationError {
@@ -1758,6 +1759,7 @@ public struct AnthropicProviderClient: ProviderStreaming, Sendable, ProviderRequ
                     }
                     if let finishReason = choice["finish_reason"] as? String, !finishReason.isEmpty {
                         terminal = true
+                        break
                     }
                     continue
                 }

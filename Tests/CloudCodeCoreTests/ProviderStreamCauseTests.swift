@@ -42,6 +42,21 @@ final class ProviderStreamCauseTests: XCTestCase {
         XCTAssertFalse(logs.contains("partial"))
     }
 
+    func testFinishReasonCompletesCompatibleStreamsBeforeConnectionCloses() async throws {
+        let body = event(#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#)
+        for kind in [ProviderStreamTestKind.openAIChat, .anthropic] {
+            let attempt = try await perform(
+                kind: kind,
+                body: body,
+                failureCode: .networkConnectionLost
+            )
+
+            XCTAssertEqual(attempt.output, "", "\(kind) must not emit text for an empty terminal chunk")
+            XCTAssertNil(attempt.error, "\(kind) should terminate without waiting for EOF or [DONE]")
+            XCTAssertEqual(attempt.requestCount, 1, "\(kind) must not replay")
+        }
+    }
+
     func testMissingTerminalAfterOutputIsRecordedForEveryProviderProtocol() async throws {
         for kind in ProviderStreamTestKind.allCases {
             let attempt = try await perform(kind: kind, body: event(kind.partialOutput))
