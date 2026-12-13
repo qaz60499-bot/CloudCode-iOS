@@ -2026,7 +2026,18 @@ final class ProviderProtocolClientTests: XCTestCase {
             session.invalidateAndCancel()
             ProviderOversizedHTTPErrorURLProtocol.reset()
         }
-        await fulfillment(of: [requestFinished, requestStopped], timeout: 5)
+        await fulfillment(of: [requestStopped], timeout: 1.5)
+        XCTAssertEqual(
+            ProviderOversizedHTTPErrorURLProtocol.bytesSentCount(),
+            262_144,
+            "the transport must stop after the bounded error body limit, not after the full response"
+        )
+        XCTAssertLessThan(
+            ProviderOversizedHTTPErrorURLProtocol.stopElapsedNanoseconds() ?? UInt64.max,
+            1_500_000_000,
+            "body-limit cancellation must happen before the two-second fallback timeout"
+        )
+        await fulfillment(of: [requestFinished], timeout: 3)
         _ = await consumer.result
     }
 
@@ -4149,17 +4160,44 @@ private final class ProviderStalledHTTPErrorURLProtocol: URLProtocol, @unchecked
 private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var stopLoadingExpectation: XCTestExpectation?
+    private static var bytesSent = 0
+    private static var firstChunkSentAt: DispatchTime?
+    private static var stopLoadingAt: DispatchTime?
+    private let stateLock = NSLock()
+    private var stopped = false
+    private let sendQueue = DispatchQueue(label: "CloudCode.ProviderOversizedHTTPErrorURLProtocol")
+    private let chunkSize = 32 * 1024
+    private let totalBodyBytes = 512 * 1024
 
     static func install(stopLoadingExpectation: XCTestExpectation) {
         lock.lock()
         self.stopLoadingExpectation = stopLoadingExpectation
+        bytesSent = 0
+        firstChunkSentAt = nil
+        stopLoadingAt = nil
         lock.unlock()
     }
 
     static func reset() {
         lock.lock()
         stopLoadingExpectation = nil
+        bytesSent = 0
+        firstChunkSentAt = nil
+        stopLoadingAt = nil
         lock.unlock()
+    }
+
+    static func bytesSentCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bytesSent
+    }
+
+    static func stopElapsedNanoseconds() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let firstChunkSentAt, let stopLoadingAt else { return nil }
+        return stopLoadingAt.uptimeNanoseconds - firstChunkSentAt.uptimeNanoseconds
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -4177,11 +4215,44 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(repeating: 0x78, count: 524_288))
+        sendQueue.async { [weak self] in
+            self?.sendNextChunk()
+        }
+    }
+
+    private func sendNextChunk() {
+        stateLock.lock()
+        let shouldStop = stopped
+        stateLock.unlock()
+        guard !shouldStop else { return }
+
+        let chunk = Data(repeating: 0x78, count: chunkSize)
+        Self.lock.lock()
+        if firstChunkSentAt == nil {
+            firstChunkSentAt = DispatchTime.now()
+        }
+        bytesSent += chunk.count
+        let currentBytes = bytesSent
+        Self.lock.unlock()
+        client?.urlProtocol(self, didLoad: chunk)
+
+        guard currentBytes < totalBodyBytes else {
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        sendQueue.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
+            self?.sendNextChunk()
+        }
     }
 
     override func stopLoading() {
+        stateLock.lock()
+        stopped = true
+        stateLock.unlock()
         Self.lock.lock()
+        if Self.stopLoadingAt == nil {
+            Self.stopLoadingAt = DispatchTime.now()
+        }
         let expectation = Self.stopLoadingExpectation
         Self.stopLoadingExpectation = nil
         Self.lock.unlock()

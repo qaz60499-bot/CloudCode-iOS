@@ -218,8 +218,8 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
         return receivedBodyData
     }
 
-    fileprivate func boundedErrorResponseBody(timeoutNanoseconds: UInt64) async -> Data {
-        await withTaskCancellationHandler {
+    fileprivate func boundedErrorResponseBody(timeoutNanoseconds: UInt64) async throws -> Data {
+        let body = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.lock()
                 guard let statusCode = responseStatusCode, !(200..<300).contains(statusCode) else {
@@ -248,6 +248,8 @@ private final class ProviderStreamingTransport: NSObject, URLSessionDataDelegate
         } onCancel: { [weak self] in
             self?.finishErrorResponseBody(cancelTransport: true)
         }
+        try Task.checkCancellation()
+        return body
     }
 
     func cancel() {
@@ -1214,7 +1216,7 @@ private extension ProviderRequestBuilding {
                         )
                         if !(200..<300).contains(http.statusCode) {
                             retryAfter = providerRetryAfter(from: http)
-                            let body = await attemptTransport.boundedErrorResponseBody(
+                            let body = try await attemptTransport.boundedErrorResponseBody(
                                 timeoutNanoseconds: 2_000_000_000
                             )
                             attemptTransport.cancel()
