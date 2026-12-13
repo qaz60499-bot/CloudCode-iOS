@@ -4228,11 +4228,11 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
 
         let chunk = Data(repeating: 0x78, count: chunkSize)
         Self.lock.lock()
-        if firstChunkSentAt == nil {
-            firstChunkSentAt = DispatchTime.now()
+        if Self.firstChunkSentAt == nil {
+            Self.firstChunkSentAt = DispatchTime.now()
         }
-        bytesSent += chunk.count
-        let currentBytes = bytesSent
+        Self.bytesSent += chunk.count
+        let currentBytes = Self.bytesSent
         Self.lock.unlock()
         client?.urlProtocol(self, didLoad: chunk)
 
