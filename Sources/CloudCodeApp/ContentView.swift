@@ -13,7 +13,7 @@ struct ContentView: View {
     @ObservedObject private var approval: ApprovalCenter
     @State private var selectedTab: RootTab = .chat
     @State private var errorBannerMessage: String?
-    @State private var errorBannerDismissTask: Task<Void, Never>?
+    @State private var failureAlertDismissed = false
 
     init(model: CloudCodeViewModel) {
         self.model = model
@@ -48,9 +48,17 @@ struct ContentView: View {
         }
         .overlay(alignment: .top) {
             if let errorBannerMessage {
-                CloudCodeErrorBanner(message: errorBannerMessage) {
-                    dismissErrorBanner()
-                }
+                CloudCodeErrorBanner(
+                    message: errorBannerMessage,
+                    viewTasks: {
+                        selectedTab = .tasks
+                    },
+                    retry: model.canRetryCurrentProviderFailure ? {
+                        dismissErrorBanner()
+                        model.retryCurrentProviderFailure()
+                    } : nil,
+                    dismiss: dismissErrorBanner
+                )
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -59,27 +67,31 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: errorBannerMessage)
         .onChange(of: model.lastError) { value in
-            presentErrorBanner(value)
+            failureAlertDismissed = false
+            if value == nil {
+                dismissErrorBanner()
+            } else {
+                presentErrorBanner(value)
+            }
         }
+        .onAppear { presentErrorBanner(model.lastError) }
         .alert("Cloud Code", isPresented: Binding(
-            get: { model.lastError != nil && model.hasCurrentProviderFailure },
-            set: { if !$0 && model.hasCurrentProviderFailure { model.lastError = nil } }
+            get: { model.lastError != nil && model.hasCurrentProviderFailure && !failureAlertDismissed },
+            set: { if !$0 { failureAlertDismissed = true } }
         )) {
             if model.hasCurrentProviderFailure {
                 if model.canRetryCurrentProviderFailure {
                     Button("重试") { model.retryCurrentProviderFailure() }
                 } else {
                     Button("查看检查点") {
-                        model.lastError = nil
                         selectedTab = .tasks
                     }
                 }
                 Button("切换厂商") {
-                    model.lastError = nil
                     selectedTab = .settings
                 }
             }
-            Button("知道了", role: .cancel) { model.lastError = nil }
+            Button("知道了", role: .cancel) {}
         } message: {
             Text(model.lastError ?? "")
         }
@@ -89,49 +101,55 @@ struct ContentView: View {
         guard let value else { return }
         let message = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
-        errorBannerDismissTask?.cancel()
         errorBannerMessage = message
         if UIApplication.shared.applicationState != .active {
             ErrorNotificationCoordinator.postIfEnabled(message)
         }
-        errorBannerDismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled else { return }
-            errorBannerMessage = nil
-        }
     }
 
     private func dismissErrorBanner() {
-        errorBannerDismissTask?.cancel()
-        errorBannerDismissTask = nil
         errorBannerMessage = nil
     }
 }
 
 private struct CloudCodeErrorBanner: View {
     let message: String
+    let viewTasks: () -> Void
+    let retry: (() -> Void)?
     let dismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Cloud Code 需要处理")
-                    .font(.subheadline.bold())
-                Text(message)
-                    .font(.caption)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Cloud Code 需要处理")
+                        .font(.subheadline.bold())
+                    Text(message)
+                        .font(.caption)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                Button(action: dismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭错误提醒")
+                .accessibilityIdentifier("CloudCodeErrorBanner.Dismiss")
             }
-            Spacer(minLength: 6)
-            Button(action: dismiss) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                Button("查看任务", action: viewTasks)
+                    .accessibilityIdentifier("CloudCodeErrorBanner.ViewTasks")
+                if let retry {
+                    Button("重试", action: retry)
+                        .accessibilityIdentifier("CloudCodeErrorBanner.Retry")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭错误提醒")
+            .font(.caption.weight(.semibold))
         }
         .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -140,6 +158,8 @@ private struct CloudCodeErrorBanner: View {
                 .stroke(.quaternary, lineWidth: 1)
         }
         .shadow(radius: 8, y: 3)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("CloudCodeErrorBanner")
     }
 }
 
@@ -2102,7 +2122,7 @@ private struct SettingsView: View {
                         .disabled(model.isProviderKeyMutationInFlight)
                     }
 
-                    Button("从文件导入 Key 配置") {
+                    Button("导入厂商配置（文件 / 粘贴）") {
                         keyInputFocused = false
                         showBootstrapImporter = true
                     }
@@ -2345,11 +2365,8 @@ private struct SettingsView: View {
                          : "\(provider.displayName) 只会从列表隐藏，安装包内置定义不会被物理删除。")
                 }
             }
-            .fileImporter(isPresented: $showBootstrapImporter, allowedContentTypes: [.json]) { result in
-                switch result {
-                case .success(let url): model.importProviderBootstrap(from: url)
-                case .failure(let error): model.lastError = String(describing: error)
-                }
+            .sheet(isPresented: $showBootstrapImporter) {
+                ProviderConfigurationImportView(model: model)
             }
             .fileImporter(isPresented: $showAppProviderImporter, allowedContentTypes: [.zip]) { result in
                 switch result {

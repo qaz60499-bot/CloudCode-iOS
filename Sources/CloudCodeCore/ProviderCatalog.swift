@@ -253,6 +253,9 @@ public struct ProviderProfile: Codable, Equatable, Identifiable, Sendable {
             }
             if slot.protocols.contains(preferredProtocol) { append([preferredProtocol]) }
             append(slot.protocols)
+            // A custom provider may aggregate keys with disjoint protocol catalogs.
+            // Its provider-wide union must not broaden an explicit per-key scope.
+            if source == .custom, !slot.protocols.isEmpty { return ordered }
         }
         if protocols.contains(preferredProtocol) { append([preferredProtocol]) }
         append(protocols)
@@ -527,6 +530,17 @@ public enum ProviderSelectionResolver {
             keySlotID: selectedSlot?.id ?? "",
             model: selectedModel
         )
+    }
+
+    /// Builds a selection for one explicitly imported provider without falling back to another route.
+    public static func importedProviderSelection(providerID: String, profiles: [ProviderProfile]) -> ProviderSelectionState? {
+        guard let profile = profiles.first(where: { $0.id == providerID && $0.enabled }),
+              !profile.keySlots.isEmpty else {
+            return nil
+        }
+        let selection = reconcile(ProviderSelectionState(providerID: providerID), profiles: profiles)
+        guard selection.providerID == providerID, !selection.keySlotID.isEmpty else { return nil }
+        return selection
     }
 }
 

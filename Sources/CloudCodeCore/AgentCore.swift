@@ -763,6 +763,44 @@ public actor AgentCore {
         )
     }
 
+    public func execute(
+        text: String,
+        inputSource: InputSource = .text,
+        session: AgentSession,
+        providerExecutionConfiguration: ProviderExecutionConfiguration,
+        allowedRoot: URL? = nil,
+        capabilityProfile: CapabilityProfile? = nil,
+        selectedSkillID: String? = nil,
+        appendUserMessage: Bool = true,
+        resumeCheckpoint: TaskCheckpoint? = nil
+    ) async throws -> String {
+        let stream = send(
+            text: text,
+            inputSource: inputSource,
+            session: session,
+            providerExecutionConfiguration: providerExecutionConfiguration,
+            allowedRoot: allowedRoot,
+            capabilityProfile: capabilityProfile,
+            selectedSkillID: selectedSkillID,
+            appendUserMessage: appendUserMessage,
+            resumeCheckpoint: resumeCheckpoint
+        )
+        var response = ""
+        for try await event in stream {
+            switch event {
+            case .token(let token):
+                response += token
+            case .approvalRequired:
+                throw AgentRunError.orchestrationStopped("此请求需要交互式批准，不能在后台直接执行。")
+            case .error(let detail):
+                throw AgentRunError.orchestrationStopped(detail)
+            default:
+                break
+            }
+        }
+        return response
+    }
+
     private func sendExecution(
         text: String,
         inputSource: InputSource = .text,

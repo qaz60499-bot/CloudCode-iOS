@@ -4163,6 +4163,51 @@ final class CloudCodeCoreTests: XCTestCase {
         XCTAssertEqual(saved.title, "create it")
     }
 
+    func testAgentExecuteWaitsForToolRoundAndReturnsFinalResponse() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let counter = InvocationCounter()
+        let provider = RecordingToolRoundProvider()
+        let registry = ToolRegistry(descriptors: [ToolDescriptor(name: "files.create", summary: "create", risk: .safeWrite)])
+        let sessions = SessionStore(root: root.appendingPathComponent("sessions", isDirectory: true))
+        let agent = AgentCore(
+            provider: provider,
+            keyVault: MemoryKeyVault(keys: ["test-key": "secret"]),
+            toolRouter: ToolRouter(
+                registry: registry,
+                executors: [CountingExecutor(route: .structuredTool, names: ["files.create"], counter: counter)],
+                executionLedger: ToolExecutionLedger(fileURL: root.appendingPathComponent("ledger.json"))
+            ),
+            registry: registry,
+            capabilityProbe: FixedCapabilityProbe(profile: CapabilityProfile(records: [])),
+            sessionStore: sessions,
+            checkpointStore: TaskCheckpointStore(fileURL: root.appendingPathComponent("checkpoints.json")),
+            maxToolRounds: 3
+        )
+        let initial = AgentSession(permissionMode: .full)
+        let configuration = ProviderConfiguration(
+            name: "test",
+            baseURL: URL(string: "https://example.com/v1")!,
+            model: "test",
+            apiKeyReference: "test-key"
+        )
+
+        let response = try await agent.execute(
+            text: "create it",
+            inputSource: .siri,
+            session: initial,
+            providerExecutionConfiguration: .network(configuration)
+        )
+
+        XCTAssertEqual(response, "done")
+        let executionCount = await counter.value()
+        XCTAssertEqual(executionCount, 1)
+        let snapshots = await provider.snapshots()
+        XCTAssertEqual(snapshots.count, 2)
+        let saved = try await sessions.load(initial.id)
+        XCTAssertEqual(saved.title, "create it")
+    }
+
     func testGUIScreenshotPayloadPolicyRejectsEmptyCorruptAndOversizedData() {
         XCTAssertFalse(GUIAutomationPayloadPolicy.isValidScreenshotJPEG(Data()))
         XCTAssertFalse(GUIAutomationPayloadPolicy.isValidScreenshotJPEG(Data([0xFF, 0xD8])))

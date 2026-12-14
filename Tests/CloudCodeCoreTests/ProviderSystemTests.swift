@@ -2027,18 +2027,18 @@ final class ProviderProtocolClientTests: XCTestCase {
             ProviderOversizedHTTPErrorURLProtocol.reset()
         }
         await fulfillment(of: [requestStopped], timeout: 1.5)
-        XCTAssertEqual(
-            ProviderOversizedHTTPErrorURLProtocol.bytesSentCount(),
-            262_144,
-            "the transport must stop after the bounded error body limit, not after the full response"
+        XCTAssertGreaterThanOrEqual(ProviderOversizedHTTPErrorURLProtocol.bytesSentCountAtStop(), 262_144)
+        XCTAssertLessThanOrEqual(
+            ProviderOversizedHTTPErrorURLProtocol.bytesSentCountAtStop(),
+            294_912,
+            "the transport may have one in-flight chunk, but must stop near the bounded error body limit"
         )
         XCTAssertLessThan(
             ProviderOversizedHTTPErrorURLProtocol.stopElapsedNanoseconds() ?? UInt64.max,
             1_500_000_000,
-            "body-limit cancellation must happen before the two-second fallback timeout"
+            "body-limit cancellation must happen before the two-second fallback timeout measured from the response"
         )
         await fulfillment(of: [requestFinished], timeout: 3)
-        _ = await consumer.result
     }
 
     func testResponsesFailureEventPreservesUpstreamDetailAsProtocolIncompatibility() async throws {
@@ -4161,10 +4161,10 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
     private static let lock = NSLock()
     private static var stopLoadingExpectation: XCTestExpectation?
     private static var bytesSent = 0
-    private static var firstChunkSentAt: DispatchTime?
+    private static var bytesSentAtStop = 0
+    private static var responseDeliveredAt: DispatchTime?
     private static var stopLoadingAt: DispatchTime?
-    private let stateLock = NSLock()
-    private var stopped = false
+    private static var stopped = false
     private let sendQueue = DispatchQueue(label: "CloudCode.ProviderOversizedHTTPErrorURLProtocol")
     private let chunkSize = 32 * 1024
     private let totalBodyBytes = 512 * 1024
@@ -4173,8 +4173,10 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
         lock.lock()
         self.stopLoadingExpectation = stopLoadingExpectation
         bytesSent = 0
-        firstChunkSentAt = nil
+        bytesSentAtStop = 0
+        responseDeliveredAt = nil
         stopLoadingAt = nil
+        stopped = false
         lock.unlock()
     }
 
@@ -4182,22 +4184,24 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
         lock.lock()
         stopLoadingExpectation = nil
         bytesSent = 0
-        firstChunkSentAt = nil
+        bytesSentAtStop = 0
+        responseDeliveredAt = nil
         stopLoadingAt = nil
+        stopped = false
         lock.unlock()
     }
 
-    static func bytesSentCount() -> Int {
+    static func bytesSentCountAtStop() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return bytesSent
+        return bytesSentAtStop
     }
 
     static func stopElapsedNanoseconds() -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
-        guard let firstChunkSentAt, let stopLoadingAt else { return nil }
-        return stopLoadingAt.uptimeNanoseconds - firstChunkSentAt.uptimeNanoseconds
+        guard let responseDeliveredAt, let stopLoadingAt else { return nil }
+        return stopLoadingAt.uptimeNanoseconds - responseDeliveredAt.uptimeNanoseconds
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -4214,6 +4218,9 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
+        Self.lock.lock()
+        Self.responseDeliveredAt = DispatchTime.now()
+        Self.lock.unlock()
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         sendQueue.async { [weak self] in
             self?.sendNextChunk()
@@ -4221,15 +4228,11 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
     }
 
     private func sendNextChunk() {
-        stateLock.lock()
-        let shouldStop = stopped
-        stateLock.unlock()
-        guard !shouldStop else { return }
-
         let chunk = Data(repeating: 0x78, count: chunkSize)
         Self.lock.lock()
-        if Self.firstChunkSentAt == nil {
-            Self.firstChunkSentAt = DispatchTime.now()
+        guard !Self.stopped else {
+            Self.lock.unlock()
+            return
         }
         Self.bytesSent += chunk.count
         let currentBytes = Self.bytesSent
@@ -4240,18 +4243,17 @@ private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @uncheck
             client?.urlProtocolDidFinishLoading(self)
             return
         }
-        sendQueue.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
+        sendQueue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
             self?.sendNextChunk()
         }
     }
 
     override func stopLoading() {
-        stateLock.lock()
-        stopped = true
-        stateLock.unlock()
         Self.lock.lock()
-        if Self.stopLoadingAt == nil {
+        if !Self.stopped {
+            Self.stopped = true
             Self.stopLoadingAt = DispatchTime.now()
+            Self.bytesSentAtStop = Self.bytesSent
         }
         let expectation = Self.stopLoadingExpectation
         Self.stopLoadingExpectation = nil

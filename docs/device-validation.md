@@ -4,6 +4,46 @@ GitHub macOS Runner validation is necessary but not sufficient. The unsigned Run
 
 The following capabilities remain `DEVICE_VALIDATION_REQUIRED` until the target TrollStore iPhone proves them at runtime.
 
+The iPhone is shared with IPA and other sessions through short leases. Acquire a fresh
+lease before every installation or device-validation operation, confirm the target and
+current owner, and release it immediately after the operation (including failure paths).
+Without a lease, do not launch the app or change the phone's foreground UI. A reachable
+SSH/VNC port is not proof of an installed build, available Keychain, or permission to act.
+
+## Provider import and Keychain
+
+- Record the installed Bundle ID/build, source commit, timestamp, and lease/evidence ID.
+- On the unlocked phone, explicitly run the own-Keychain probe. Require successful add,
+  read-back, delete, and a final `errSecItemNotFound` lookup. A delete failure must not be
+  reported as available. `-34018` means an installed identity/access-group failure;
+  `-25308` means protected Keychain access is unavailable. Neither is a malformed API Key.
+- Inspect the delivered/installed signing identity separately from the source entitlements.
+  Plist presence and macOS Keychain tests alone do not prove iPhone authorization.
+- Import a disposable v2 configuration from a file and from explicit paste. Verify the
+  preview's host/auth/protocol/model scopes; cancel and confirm nothing changed.
+- Confirm import, check Keychain read-back and metadata after relaunch, and test a failed
+  metadata save without losing previous credentials. Diagnostic exports must contain no Key.
+- Mixed valid/unknown v1 entries, duplicated slots, invalid fingerprints, oversized files,
+  and disallowed endpoints must fail before any write. Source files remain intact.
+- Change a custom provider's endpoint and Key together. While import is in progress, no
+  chat/resume or catalog/Key validation may send the new Key to the previous endpoint.
+- With the computer disconnected, verify the selected HTTPS provider/model on iPhone.
+  A desktop `127.0.0.1` relay cannot satisfy independent-phone acceptance.
+
+## Current container and approved IPA boundaries
+
+- Reinstall a disposable app externally; test while its old container still exists and
+  after it disappears. Resolve the current UUID by Bundle ID, never the list cache.
+- A missing container root must return unavailable; a new file inside a live container
+  may still resolve as a prospective target for the ordinary write-policy path.
+- IPA metadata approval and helper installation must use the same private snapshot.
+  Replacing the original IPA during approval must not change the approved bytes.
+  Replacing or modifying the staged copy must be rejected. Denial/failure must clean up
+  the staged directory while preserving the original IPA.
+- URL Scheme launch already has source validation and foreground verification; foreground
+  success alone does not prove the destination page or requested action. There is currently
+  no dedicated App Intent adapter; it is optional additional integration, not proven capability.
+
 ## Filesystem
 
 - Read outside Cloud Code's own sandbox/container.
@@ -61,6 +101,10 @@ Build 37 has two distinct GUI backend classes and they must never be conflated:
 2. XCTest/WDA may be added as a replaceable external adapter. A missing WDA service must not affect Cloud Code startup/chat and must never be treated as proof that the TrollStore-native backend is ready.
 
 The TrollStore-native device test sequence is:
+
+The AX-specific steps below require explicit AX diagnostics and the guarded cleanup runner.
+Ordinary screenshot/OCR acceptance uses ScreenshotService → local Vision OCR and must not
+start AccessibilityAudit/Inspector or leave monitoring enabled.
 
 1. Explicit device refresh performs only a lightweight bounded helper handshake; it must not touch global screenshot, AX tree, coordinate-space, or synthetic-touch paths that can destabilize a private runtime.
 2. Open a harmless deterministic test app. An exact `gui.openApp` request may self-validate its LaunchServices backend when the cached status is `device_validation_required`.

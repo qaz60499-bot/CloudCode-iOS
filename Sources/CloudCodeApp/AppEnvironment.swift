@@ -15,6 +15,29 @@ private enum ProviderLiveVerificationState {
     case failed
 }
 
+private enum SiriAgentRequestError: LocalizedError {
+    case emptyRequest
+    case bootstrapFailed
+    case providerConfigurationImportInFlight
+    case providerUnavailable
+    case foregroundProviderUnsupported
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyRequest:
+            return "任务内容为空。"
+        case .bootstrapFailed:
+            return "Cloud Code 初始化未完成，任务没有发送。"
+        case .providerConfigurationImportInFlight:
+            return "厂商配置仍在导入，请稍后重试。"
+        case .providerUnavailable:
+            return "当前已选厂商、模型或 Key 配置不可用；没有切换到其他模型。"
+        case .foregroundProviderUnsupported:
+            return "当前已选 App Provider 需要前台操作；后台请求不会打开其他 App 或切换厂商。"
+        }
+    }
+}
+
 private struct ProviderLiveMetadataRefreshResult {
     var catalogApplied: Bool
     var state: ProviderLiveVerificationState
@@ -97,6 +120,16 @@ public struct ResourceExplorerStructuredPreview: Identifiable, Equatable, Sendab
 
 @MainActor
 public final class CloudCodeViewModel: ObservableObject {
+    private static weak var foregroundRuntime: CloudCodeViewModel?
+
+    public static var activeRuntime: CloudCodeViewModel? {
+        foregroundRuntime
+    }
+
+    public static func installActiveRuntime(_ runtime: CloudCodeViewModel) {
+        foregroundRuntime = runtime
+    }
+
     @Published public var session: AgentSession
     @Published private var streamingAssistantMessageIDs: [UUID: UUID] = [:]
     @Published public private(set) var runningSessionIDs: Set<UUID> = []
@@ -139,6 +172,7 @@ public final class CloudCodeViewModel: ObservableObject {
     @Published public private(set) var appProviderPackages: [AppProviderPackageSummary] = []
     @Published public private(set) var appProviderStatusMessages: [String: String] = [:]
     @Published public private(set) var installedKeyReferences: Set<String> = []
+    @Published public private(set) var isProviderConfigurationImportInFlight = false
     @Published public var selectedProviderBackend: ProviderBackend
     @Published public var selectedAppProviderPackageID: String
     @Published public var selectedProviderID: String
@@ -197,6 +231,8 @@ public final class CloudCodeViewModel: ObservableObject {
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
     private var activeRunTokens: [UUID: UUID] = [:]
     private var providerConfigurationGenerations: [String: UUID] = [:]
+    // Held across awaits so an import cannot pair a new Key with an old discovery endpoint.
+    private var activeProviderConfigurationReaders = 0
     private var activeConfigurations: [UUID: ProviderExecutionConfiguration] = [:]
     private var liveSessions: [UUID: AgentSession] = [:]
     private lazy var streamingUIFlushCoordinator = StreamingUIFlushCoordinator { [weak self] sessionID in
@@ -220,6 +256,7 @@ public final class CloudCodeViewModel: ObservableObject {
     private var appProviderSelfTestPackageID: String?
     private var appProviderSelfTestLifecycleFailureReason: String?
     private var didBootstrap = false
+    private let backgroundIntentRuntime: Bool
     private static let providerKeyMutationOperationKey = "provider-key:mutation"
     private static let manualProviderKeyOverridesDefaultsKey = "provider.key.manualOverrides"
     private static let explicitCustomModelOverridesDefaultsKey = "provider.model.explicitCustomOverrides"
@@ -239,7 +276,8 @@ public final class CloudCodeViewModel: ObservableObject {
 
     public init(
         startupBreadcrumbStore: StartupBreadcrumbStore = StartupBreadcrumbStore(),
-        startupRunID: UUID? = nil
+        startupRunID: UUID? = nil,
+        backgroundIntentRuntime: Bool = false
     ) {
         let resolvedStartupRunID: UUID
         if let startupRunID {
@@ -250,6 +288,7 @@ public final class CloudCodeViewModel: ObservableObject {
         }
         self.startupBreadcrumbStore = startupBreadcrumbStore
         self.startupRunID = resolvedStartupRunID
+        self.backgroundIntentRuntime = backgroundIntentRuntime
         let previousStartupRun = startupBreadcrumbStore.previousRun(excluding: resolvedStartupRunID)
         self.previousStartupRun = previousStartupRun
         self.previousStartupCompleted = previousStartupRun.map {
@@ -385,20 +424,26 @@ public final class CloudCodeViewModel: ObservableObject {
         )
 
         let defaults = UserDefaults.standard
-        let inheritedAutoResumeIntentAtLaunch = defaults.bool(forKey: Self.autoResumeTaskDefaultsKey)
-        let inheritedBackgroundRunIntentAtLaunch = defaults.bool(forKey: Self.backgroundRunIntentDefaultsKey)
+        let inheritedAutoResumeIntentAtLaunch = backgroundIntentRuntime
+            ? false
+            : defaults.bool(forKey: Self.autoResumeTaskDefaultsKey)
+        let inheritedBackgroundRunIntentAtLaunch = backgroundIntentRuntime
+            ? false
+            : defaults.bool(forKey: Self.backgroundRunIntentDefaultsKey)
         // Build 131 replaces the old global skill toggle with per-session specialist bindings.
         // Drop the legacy global selection so an ordinary conversation can never inherit BOSS mode.
-        defaults.removeObject(forKey: Self.selectedSemanticSkillDefaultsKey)
+        if !backgroundIntentRuntime {
+            defaults.removeObject(forKey: Self.selectedSemanticSkillDefaultsKey)
+        }
         self.inheritedAutoResumeIntentAtLaunch = inheritedAutoResumeIntentAtLaunch
         self.inheritedBackgroundRunIntentAtLaunch = inheritedBackgroundRunIntentAtLaunch
-        if inheritedAutoResumeIntentAtLaunch {
+        if !backgroundIntentRuntime && inheritedAutoResumeIntentAtLaunch {
             // Consume the persisted run intent as a one-shot token at process construction. A
             // background-origin restart may re-arm it once after checkpoint recovery, but a crash
             // during that cold-launch recovery must not create a permanent relaunch loop.
             defaults.set(false, forKey: Self.autoResumeTaskDefaultsKey)
         }
-        if inheritedBackgroundRunIntentAtLaunch {
+        if !backgroundIntentRuntime && inheritedBackgroundRunIntentAtLaunch {
             // Also consume the background provenance bit before any recovery work. It is written
             // again only by a later real scene transition into background while a task is running.
             defaults.set(false, forKey: Self.backgroundRunIntentDefaultsKey)
@@ -432,7 +477,9 @@ public final class CloudCodeViewModel: ObservableObject {
                 keySlotID: rawStoredSelection.keySlotID,
                 model: String(rawStoredSelection.model.dropFirst(7))
             )
-            defaults.set(storedSelection.model, forKey: "provider.selected.model")
+            if !backgroundIntentRuntime {
+                defaults.set(storedSelection.model, forKey: "provider.selected.model")
+            }
         }
         var selection = ProviderSelectionResolver.reconcile(storedSelection, profiles: allProfiles)
         // Preserve an exact persisted Provider/Key/model selection across restart even when the
@@ -1014,6 +1061,11 @@ public final class CloudCodeViewModel: ObservableObject {
                 isRefreshingCapabilities = false
             }
 
+            if backgroundIntentRuntime {
+                await bootstrapForBackgroundIntent()
+                return
+            }
+
             // Crash-loop recovery must execute before the normal diagnostics stack or any other
             // bootstrap subsystem. StartupBreadcrumbStore is intentionally tiny and independent.
             if previousStartupRun != nil && !previousStartupCompleted {
@@ -1168,6 +1220,23 @@ public final class CloudCodeViewModel: ObservableObject {
         }
     }
 
+    private func bootstrapForBackgroundIntent() async {
+        recordStartupBreadcrumb("bootstrap.background.begin")
+        isRefreshingCapabilities = true
+        capabilityRefreshMessage = "后台任务准备中"
+        capabilities = await capabilityProbe.probeStartupSafe()
+        lastCapabilityRefreshAt = capabilities.generatedAt
+        capabilityRefreshMessage = Self.capabilitySummary(capabilities)
+        capabilityGraph = CapabilityGraphBuilder().build(
+            profile: capabilities,
+            tools: await toolRegistry.all()
+        )
+        await reloadSemanticSkills()
+        didBootstrap = true
+        recordStartupBreadcrumb("bootstrap.background.completed")
+        recordStartupBreadcrumb("bootstrap.completed")
+    }
+
     public var isRunning: Bool {
         !runningSessionIDs.isEmpty
     }
@@ -1258,6 +1327,9 @@ public final class CloudCodeViewModel: ObservableObject {
 
     @discardableResult
     public func verifySelectedKeyPresence() async -> Bool {
+        guard !isProviderConfigurationImportInFlight else { return false }
+        activeProviderConfigurationReaders += 1
+        defer { activeProviderConfigurationReaders -= 1 }
         guard let provider = selectedProvider, !selectedKeySlotID.isEmpty else {
             providerKeyCheckMessage = "请先选择厂商和 Key。"
             lastError = providerKeyCheckMessage
@@ -1265,6 +1337,7 @@ public final class CloudCodeViewModel: ObservableObject {
         }
         let keySlotID = selectedKeySlotID
         let reference = ProviderCatalog.keyReference(providerID: provider.id, keySlotID: keySlotID)
+        let configurationGeneration = providerConfigurationGenerations[provider.id]
         recordStartupBreadcrumb("provider.key.explicit-check.begin")
         do {
             let value = try await keyVault.key(for: reference)
@@ -1274,6 +1347,7 @@ public final class CloudCodeViewModel: ObservableObject {
             if provider.id == selectedProviderID, keySlotID == selectedKeySlotID {
                 _ = await refreshSelectedProviderModelCatalog(showStatus: false)
             }
+            guard providerConfigurationGenerations[provider.id] == configurationGeneration else { return false }
             if let providerIndex = providerProfiles.firstIndex(where: { $0.id == provider.id }),
                let slotIndex = providerProfiles[providerIndex].keySlots.firstIndex(where: { $0.id == keySlotID }) {
                 switch refresh.state {
@@ -1340,6 +1414,39 @@ public final class CloudCodeViewModel: ObservableObject {
             guard let self else { return }
             _ = await self.refreshSelectedProviderModelCatalog(showStatus: false)
         }
+    }
+
+    /// Switches the active route to the explicitly chosen imported provider, then checks its Key
+    /// and live model metadata. This deliberately does not send a chat task.
+    @discardableResult
+    public func selectImportedProviderAndVerify(_ providerID: String) async -> Bool {
+        guard !isProviderConfigurationImportInFlight else {
+            let message = "厂商配置仍在导入，请稍后再试。"
+            providerKeyCheckMessage = message
+            lastError = message
+            return false
+        }
+        guard runningSessionIDs.isEmpty else {
+            let message = "请等待当前任务结束，再切换并验证厂商。"
+            providerKeyCheckMessage = message
+            lastError = message
+            return false
+        }
+        guard let selection = ProviderSelectionResolver.importedProviderSelection(
+            providerID: providerID,
+            profiles: providerProfiles
+        ) else {
+            let message = "找不到可用于验证的导入厂商或 Key 槽位，请重新读取配置。"
+            providerKeyCheckMessage = message
+            lastError = message
+            return false
+        }
+
+        providerKeyCheckMessage = nil
+        lastError = nil
+        selectedProviderBackend = .network
+        applySelection(selection)
+        return await verifySelectedKeyPresence()
     }
 
     public func selectKey(_ keySlotID: String) {
@@ -1423,6 +1530,9 @@ public final class CloudCodeViewModel: ObservableObject {
 
     @discardableResult
     public func refreshSelectedProviderModelCatalog(showStatus: Bool = true, cachedModels: [String]? = nil, cachedBaseURL: URL? = nil, cachedKeyFingerprint: String? = nil) async -> Bool {
+        guard !isProviderConfigurationImportInFlight else { return false }
+        activeProviderConfigurationReaders += 1
+        defer { activeProviderConfigurationReaders -= 1 }
         if showStatus {
             // This method is invoked from the Network Provider section's explicit "refresh models"
             // action. Treat that user action as a routing choice, just like changing provider/key/model.
@@ -1701,6 +1811,12 @@ public final class CloudCodeViewModel: ObservableObject {
         recordStartupBreadcrumb("provider.key.save.begin")
         let incomingFingerprint = ProviderFingerprint.sha256(normalizedSecret)
         do {
+            try preflightCustomProviderKeyPersistence(
+                providerID: providerID,
+                keySlotID: keySlotID,
+                fingerprint: incomingFingerprint,
+                status: .needsValidation
+            )
             _ = try await ProviderKeyProvisioner.apply(
                 [ProviderKeyMutation(reference: reference, secret: normalizedSecret)],
                 vault: keyVault
@@ -1803,6 +1919,14 @@ public final class CloudCodeViewModel: ObservableObject {
         session.model = selectedModel
         return true
     }
+
+#if DEBUG
+    func seedRetryableTaskFailureForUITesting() {
+        providerFailureSessionIDs.insert(session.id)
+        retryableProviderFailureSessionIDs.insert(session.id)
+        lastError = "UI 测试：任务失败，结果尚未确认。"
+    }
+#endif
 
     public func retryCurrentProviderFailure() {
         let sessionID = session.id
@@ -1916,13 +2040,111 @@ public final class CloudCodeViewModel: ObservableObject {
         )
     }
 
+    public func sendSiriRequest(_ text: String) {
+        let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !didBootstrap {
+                bootstrap()
+                if let bootstrapTask {
+                    await bootstrapTask.value
+                }
+            }
+            guard didBootstrap else {
+                lastError = "Cloud Code 初始化未完成，Siri 请求没有发送。"
+                return
+            }
+            sendInternal(
+                request,
+                imageData: nil,
+                imageMimeType: "image/jpeg",
+                imageFilename: "photo.jpg",
+                allowCheckpointResume: true,
+                inputSource: .siri
+            )
+        }
+    }
+
+    public func executeSiriRequest(_ text: String) async throws -> String {
+        let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty else { throw SiriAgentRequestError.emptyRequest }
+        guard !isProviderConfigurationImportInFlight else {
+            throw SiriAgentRequestError.providerConfigurationImportInFlight
+        }
+        if !didBootstrap {
+            bootstrap()
+            if let bootstrapTask {
+                await bootstrapTask.value
+            }
+        }
+        guard didBootstrap else { throw SiriAgentRequestError.bootstrapFailed }
+        guard selectedProviderBackend != .appBacked else {
+            throw SiriAgentRequestError.foregroundProviderUnsupported
+        }
+
+        let requestSession = AgentSession(
+            permissionMode: permissionMode,
+            providerID: selectedProviderID,
+            keySlotID: selectedKeySlotID,
+            model: selectedModel,
+            specializedSkillID: selectedSemanticSkillID
+        )
+        guard let configuration = currentProviderExecutionConfiguration(sessionID: requestSession.id) else {
+            throw SiriAgentRequestError.providerUnavailable
+        }
+        guard case .network(let networkConfiguration) = configuration else {
+            throw SiriAgentRequestError.foregroundProviderUnsupported
+        }
+        try await ensureBundledProviderKeyAvailableForExecution(
+            networkConfiguration,
+            sessionID: requestSession.id
+        )
+
+        let allowedRoot = capabilities.isAvailable("filesystem.unrestricted")
+            ? nil
+            : URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let skillID = requestSession.specializedSkillID
+        let executionTask = Task {
+            try await agentCore.execute(
+                text: request,
+                inputSource: .siri,
+                session: requestSession,
+                providerExecutionConfiguration: configuration,
+                allowedRoot: allowedRoot,
+                capabilityProfile: capabilities,
+                selectedSkillID: skillID
+            )
+        }
+#if canImport(UIKit)
+        let backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "CloudCode.AgentIntent") {
+            executionTask.cancel()
+        }
+        defer {
+            if backgroundTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            }
+        }
+#endif
+        return try await withTaskCancellationHandler {
+            try await executionTask.value
+        } onCancel: {
+            executionTask.cancel()
+        }
+    }
+
     private func sendInternal(
         _ text: String,
         imageData: Data?,
         imageMimeType: String,
         imageFilename: String,
-        allowCheckpointResume: Bool
+        allowCheckpointResume: Bool,
+        inputSource: InputSource = .text
     ) {
+        guard !isProviderConfigurationImportInFlight else {
+            lastError = "正在导入厂商配置，请等待保存完成后再发送。"
+            return
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || imageData != nil else { return }
         if let imageData, (imageData.isEmpty || imageData.count > ChatMessageAttachmentPolicy.maxImageBytes) {
@@ -1944,7 +2166,8 @@ public final class CloudCodeViewModel: ObservableObject {
                 trimmed,
                 imageData: imageData,
                 imageMimeType: imageMimeType,
-                imageFilename: imageFilename
+                imageFilename: imageFilename,
+                inputSource: inputSource
             )
             return
         }
@@ -1966,7 +2189,8 @@ public final class CloudCodeViewModel: ObservableObject {
                         imageData: nil,
                         imageMimeType: imageMimeType,
                         imageFilename: imageFilename,
-                        allowCheckpointResume: false
+                        allowCheckpointResume: false,
+                        inputSource: inputSource
                     )
                 }
             }
@@ -2053,6 +2277,7 @@ public final class CloudCodeViewModel: ObservableObject {
                 recordStartupBreadcrumb("runtime.agent.stream.attach")
                 let stream = await agentCore.send(
                     text: requestText,
+                    inputSource: inputSource,
                     session: requestSession,
                     providerExecutionConfiguration: config,
                     allowedRoot: allowedRoot,
@@ -2134,7 +2359,8 @@ public final class CloudCodeViewModel: ObservableObject {
         _ text: String,
         imageData: Data?,
         imageMimeType: String,
-        imageFilename: String
+        imageFilename: String,
+        inputSource: InputSource
     ) {
         let sessionID = session.id
         guard runningSessionIDs.contains(sessionID) else { return }
@@ -2163,6 +2389,9 @@ public final class CloudCodeViewModel: ObservableObject {
         liveSessions[sessionID] = visible
         streamingAssistantMessageIDs.removeValue(forKey: sessionID)
         sessionActivityLines[sessionID, default: []].append("已收到追加指令；将在安全边界中止旧规划或完成当前不可打断步骤后按新要求继续。")
+        if inputSource != .text {
+            sessionActivityLines[sessionID, default: []].append("输入来源：\(inputSource.rawValue)")
+        }
         upsertSessionHistory(visible)
         syncVisibleSessionState(sessionID)
 
@@ -2792,6 +3021,10 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     public func resumeTask(_ checkpoint: TaskCheckpoint) {
+        guard !isProviderConfigurationImportInFlight else {
+            lastError = "正在导入厂商配置，请等待保存完成后再继续任务。"
+            return
+        }
         let sessionID = checkpoint.sessionID
         guard !runningSessionIDs.contains(sessionID) else { return }
         let operationKey = checkpointOperationKey(checkpoint.id)
@@ -4323,6 +4556,7 @@ public final class CloudCodeViewModel: ObservableObject {
                     source: .custom,
                     customModelAllowed: true
                 ).normalizedForOfficialCompatibilityEndpoint()
+                try validateCustomProviderCatalog(providerProfiles + [profile])
                 try keyVault.set(apiKey, for: reference)
                 let stored = try await keyVault.key(for: reference)
                 guard stored == apiKey else { throw ProviderKeyProvisioningError.verificationFailed(reference) }
@@ -4433,6 +4667,9 @@ public final class CloudCodeViewModel: ObservableObject {
                     effectiveKey: effectiveKey
                 )
                 if !trimmedKey.isEmpty {
+                    try validateCustomProviderCatalog(
+                        providerProfiles.map { $0.id == updatedProvider.id ? updatedProvider : $0 }
+                    )
                     // The existing provisioner snapshots and verifies Keychain, then rolls it back
                     // if the configuration's atomic save fails. Do not publish key overrides early.
                     _ = try await ProviderKeyProvisioner.apply(
@@ -4572,6 +4809,70 @@ public final class CloudCodeViewModel: ObservableObject {
         activityLines.append("已恢复显示所有隐藏的内置厂商。")
     }
 
+    public func applyProviderConfigurationImport(_ plan: ProviderConfigurationImportPlan) async -> Bool {
+        guard activeProviderConfigurationReaders == 0 else {
+            lastError = "厂商检查或模型刷新正在进行，请等待完成后再导入。"
+            return false
+        }
+        guard runningSessionIDs.isEmpty else {
+            lastError = "请等待运行中的任务结束，再导入厂商配置。"
+            return false
+        }
+        guard providerProfiles == plan.originalProfiles else {
+            lastError = "厂商配置已发生变化，请重新读取并核对导入预览。"
+            return false
+        }
+        guard beginExclusiveOperation(Self.providerKeyMutationOperationKey) else {
+            lastError = "另一个厂商 Key 操作正在进行中。"
+            return false
+        }
+        isProviderConfigurationImportInFlight = true
+        defer {
+            isProviderConfigurationImportInFlight = false
+            endExclusiveOperation(Self.providerKeyMutationOperationKey)
+        }
+        do {
+            // This encoding contains profiles/fingerprints only, never the import mutations.
+            let metadata = try ProviderProfileCatalogPersistence.encode(
+                plan.profiles.filter { $0.source == .custom },
+                outputFormatting: [.prettyPrinted, .sortedKeys]
+            )
+            try FileManager.default.createDirectory(at: customProviderFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // Discard any outstanding discovery response for the configuration being replaced.
+            for item in plan.summaries { providerConfigurationGenerations[item.id] = UUID() }
+            let count = try await ProviderKeyProvisioner.apply(plan.mutations, vault: keyVault, finalizer: { [self] in
+                try await MainActor.run {
+                    guard self.providerProfiles == plan.originalProfiles else { throw CocoaError(.userCancelled) }
+                    // Invalidating derived caches is safe even if the final metadata save fails.
+                    for item in plan.summaries {
+                        try ProviderLiveModelCatalogCache.remove(providerID: item.id, from: self.liveProviderCatalogFileURL)
+                    }
+                    try metadata.write(to: self.customProviderFileURL, options: .atomic)
+                    self.providerProfiles = plan.profiles
+                }
+            })
+            let references = Set(plan.mutations.map(\.reference))
+            installedKeyReferences.formUnion(references)
+            updateManualProviderKeyOverrides { $0.formUnion(references) }
+            for item in plan.summaries { clearProviderEndpointHealth(providerID: item.id) }
+            applySelection(ProviderSelectionResolver.reconcile(
+                ProviderSelectionState(providerID: selectedProviderID, keySlotID: selectedKeySlotID, model: selectedModel),
+                profiles: providerProfiles
+            ))
+            providerKeyCheckMessage = "已导入 \(plan.summaries.count) 个厂商、\(count) 个 Key；等待上游验证。"
+            activityLines.append("厂商配置导入完成：\(plan.summaries.count) 个厂商、\(count) 个 Key。")
+            lastError = nil
+            return true
+        } catch {
+            if error is CocoaError {
+                lastError = "配置保存失败或预览已过期。Keychain 写入已进入回滚流程，请重新读取配置。"
+            } else {
+                lastError = "配置导入失败：\(Self.userFacingProviderBootstrapError(error))"
+            }
+            return false
+        }
+    }
+
     public func importProviderBootstrap(from url: URL) {
         let operationKey = Self.providerKeyMutationOperationKey
         guard beginExclusiveOperation(operationKey) else {
@@ -4660,6 +4961,12 @@ public final class CloudCodeViewModel: ObservableObject {
             if let declared = key.fingerprint, !declared.isEmpty, declared != fingerprint {
                 throw CocoaError(.fileReadCorruptFile)
             }
+            try preflightCustomProviderKeyPersistence(
+                providerID: provider.id,
+                keySlotID: selectedKeySlotID,
+                fingerprint: fingerprint,
+                status: .needsValidation
+            )
             _ = try await ProviderKeyProvisioner.apply(
                 [ProviderKeyMutation(reference: reference, secret: key.secret)],
                 vault: keyVault
@@ -4691,7 +4998,13 @@ public final class CloudCodeViewModel: ObservableObject {
 
     @discardableResult
     private func refreshLiveProviderMetadataIfNeeded(providerID: String, keySlotID: String, apiKey: String) async -> ProviderLiveMetadataRefreshResult {
+        guard !isProviderConfigurationImportInFlight else {
+            return ProviderLiveMetadataRefreshResult(catalogApplied: false, state: .failed, readiness: .needsValidation, modelCount: 0, diagnostic: "配置导入期间暂停上游验证。")
+        }
+        activeProviderConfigurationReaders += 1
+        defer { activeProviderConfigurationReaders -= 1 }
         guard let providerIndex = providerProfiles.firstIndex(where: { $0.id == providerID }),
+              let slot = providerProfiles[providerIndex].keySlots.first(where: { $0.id == keySlotID }),
               !keySlotID.isEmpty,
               !apiKey.isEmpty else {
             return ProviderLiveMetadataRefreshResult(catalogApplied: false, state: .failed, readiness: .needsValidation, modelCount: 0, diagnostic: "厂商、Key 槽位或 Key 内容缺失。")
@@ -4700,7 +5013,8 @@ public final class CloudCodeViewModel: ObservableObject {
         let configurationGeneration = providerConfigurationGenerations[providerID]
         let isOfficialGeminiAPI = ProviderEndpointPolicy.isOfficialGeminiAPI(profile.baseURL)
         let preferredAuthMode: ProviderAuthMode = isOfficialGeminiAPI ? .xAPIKey : profile.authMode
-        let inferenceProtocols: [ProviderProtocol] = isOfficialGeminiAPI ? [.openAIChat] : profile.protocols
+        let inferenceProtocols: [ProviderProtocol] = isOfficialGeminiAPI ? [.openAIChat]
+            : (profile.source == .custom && !slot.protocols.isEmpty ? slot.protocols : profile.protocols)
         var fallbackInferenceCandidates: [String] = []
         if providerID == selectedProviderID, keySlotID == selectedKeySlotID {
             let selectedCandidate = ProviderEndpointPolicy.normalizedModelID(selectedModel, for: profile.baseURL)
@@ -5007,6 +5321,12 @@ public final class CloudCodeViewModel: ObservableObject {
             throw CocoaError(.fileReadCorruptFile)
         }
 
+        try preflightCustomProviderKeyPersistence(
+            providerID: provider.id,
+            keySlotID: slotID,
+            fingerprint: fingerprint,
+            status: .needsValidation
+        )
         _ = try await ProviderKeyProvisioner.apply(
             [ProviderKeyMutation(reference: reference, secret: key.secret)],
             vault: keyVault
@@ -5175,12 +5495,38 @@ public final class CloudCodeViewModel: ObservableObject {
         }
     }
 
+    private func preflightCustomProviderKeyPersistence(
+        providerID: String,
+        keySlotID: String,
+        fingerprint: String,
+        status: ProviderKeyStatus
+    ) throws {
+        guard let providerIndex = providerProfiles.firstIndex(where: { $0.id == providerID }),
+              providerProfiles[providerIndex].source == .custom else { return }
+        var prospectiveProfiles = providerProfiles
+        prospectiveProfiles[providerIndex].updateKeyFingerprint(
+            fingerprint,
+            keySlotID: keySlotID,
+            status: status
+        )
+        try validateCustomProviderCatalog(prospectiveProfiles)
+    }
+
+    private func validateCustomProviderCatalog(_ profiles: [ProviderProfile]) throws {
+        _ = try ProviderProfileCatalogPersistence.encode(
+            profiles.filter { $0.source == .custom },
+            outputFormatting: [.prettyPrinted, .sortedKeys]
+        )
+    }
+
     private func persistCustomProviders() throws {
         let profiles = providerProfiles.filter { $0.source == .custom }
         try FileManager.default.createDirectory(at: customProviderFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(profiles).write(to: customProviderFileURL, options: .atomic)
+        let data = try ProviderProfileCatalogPersistence.encode(
+            profiles,
+            outputFormatting: [.prettyPrinted, .sortedKeys]
+        )
+        try data.write(to: customProviderFileURL, options: .atomic)
     }
 
     private static func loadCustomProviders(from url: URL) -> [ProviderProfile] {
@@ -5188,15 +5534,16 @@ public final class CloudCodeViewModel: ObservableObject {
               let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attributes[.size] as? NSNumber,
               size.int64Value >= 0,
-              size.int64Value <= 2 * 1024 * 1024,
+              size.int64Value <= Int64(ProviderProfileCatalogPersistence.maximumBytes),
               let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-              let profiles = try? JSONDecoder().decode([ProviderProfile].self, from: data) else { return [] }
+              let profiles = try? ProviderProfileCatalogPersistence.decode(data) else { return [] }
 
         let normalizedProfiles = profiles.map { $0.normalizedForOfficialCompatibilityEndpoint() }
         if normalizedProfiles != profiles {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let migrated = try? encoder.encode(normalizedProfiles) {
+            if let migrated = try? ProviderProfileCatalogPersistence.encode(
+                normalizedProfiles,
+                outputFormatting: [.prettyPrinted, .sortedKeys]
+            ) {
                 try? migrated.write(to: url, options: .atomic)
             }
         }
@@ -5217,9 +5564,10 @@ public final class CloudCodeViewModel: ObservableObject {
             at: url,
             allowedRoot: nil,
             expectedIdentity: sourceIdentity,
-            maxBytes: 1_048_576
+            maxBytes: 1_048_577
         )
         defer { data.resetBytes(in: 0..<data.count) }
+        guard data.count <= 1_048_576 else { throw CocoaError(.fileReadCorruptFile) }
         let sourceContentFingerprint = ProviderFingerprint.sha256(data)
         let payload = try ProviderBootstrapPayload.decodeBootstrap(from: data)
         guard payload.schemaVersion == 1 else { throw CocoaError(.fileReadCorruptFile) }
@@ -5228,10 +5576,16 @@ public final class CloudCodeViewModel: ObservableObject {
         var pending: [(providerID: String, keySlotID: String, reference: String, secret: String)] = []
         var plannedReferences = Set<String>()
         for providerKeys in payload.providers {
-            guard let providerIndex = providerProfileIndex(forBootstrapProviderID: providerKeys.providerID) else { continue }
+            guard let providerIndex = providerProfileIndex(forBootstrapProviderID: providerKeys.providerID) else {
+                if removeSource { throw CocoaError(.fileReadCorruptFile) }
+                continue
+            }
             let profile = providerProfiles[providerIndex]
             for key in providerKeys.keys {
-                guard let slot = profile.keySlots.first(where: { $0.id == key.slotID }), !key.secret.isEmpty else { continue }
+                guard let slot = profile.keySlots.first(where: { $0.id == key.slotID }), !key.secret.isEmpty else {
+                    if removeSource { throw CocoaError(.fileReadCorruptFile) }
+                    continue
+                }
                 let fingerprint = ProviderFingerprint.sha256(key.secret)
                 if let declared = key.fingerprint, !declared.isEmpty, declared != fingerprint { throw CocoaError(.fileReadCorruptFile) }
                 let reference = ProviderCatalog.keyReference(providerID: profile.id, keySlotID: slot.id)
@@ -5246,6 +5600,17 @@ public final class CloudCodeViewModel: ObservableObject {
         }
 
         let mutations = pending.map { ProviderKeyMutation(reference: $0.reference, secret: $0.secret) }
+        var profilesAfterBootstrap = providerProfiles
+        for item in pending {
+            guard let providerIndex = profilesAfterBootstrap.firstIndex(where: { $0.id == item.providerID }),
+                  profilesAfterBootstrap[providerIndex].source == .custom else { continue }
+            profilesAfterBootstrap[providerIndex].updateKeyFingerprint(
+                ProviderFingerprint.sha256(item.secret),
+                keySlotID: item.keySlotID,
+                status: .needsValidation
+            )
+        }
+        try validateCustomProviderCatalog(profilesAfterBootstrap)
         let importedCount = try await ProviderKeyProvisioner.apply(
             mutations,
             vault: keyVault,
@@ -5255,7 +5620,7 @@ public final class CloudCodeViewModel: ObservableObject {
                         at: url,
                         allowedRoot: nil,
                         expectedIdentity: sourceIdentity,
-                        maxBytes: 1_048_576
+                        maxBytes: 1_048_577
                     )
                     defer { currentData.resetBytes(in: 0..<currentData.count) }
                     guard ProviderFingerprint.sha256(currentData) == sourceContentFingerprint else {
@@ -5465,6 +5830,9 @@ public final class CloudCodeViewModel: ObservableObject {
     }
 
     private static func userFacingProviderBootstrapError(_ error: Error) -> String {
+        if error is ProviderProfileCatalogPersistenceError {
+            return error.localizedDescription
+        }
         if let decodingError = error as? DecodingError {
             switch decodingError {
             case .dataCorrupted:

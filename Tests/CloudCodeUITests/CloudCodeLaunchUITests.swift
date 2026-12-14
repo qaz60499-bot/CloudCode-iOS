@@ -191,6 +191,45 @@ final class CloudCodeLaunchUITests: XCTestCase {
         XCTAssertFalse(app.textFields["路径"].exists, "Explorer 首屏不应恢复为路径输入并自动打开目录的旧模式")
     }
 
+    func testTaskFailureBannerPersistsAndOpensTaskRecovery() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test-retryable-task-failure"]
+        app.launch()
+
+        let failureAlert = app.alerts["Cloud Code"]
+        XCTAssertTrue(failureAlert.waitForExistence(timeout: 20), "模拟任务失败没有显示恢复入口")
+        XCTAssertTrue(failureAlert.buttons["重试"].exists, "可重试任务没有显示重试操作")
+        failureAlert.buttons["知道了"].tap()
+
+        let banner = app.descendants(matching: .any)["CloudCodeErrorBanner"]
+        let viewTasks = app.buttons["CloudCodeErrorBanner.ViewTasks"]
+        let retry = app.buttons["CloudCodeErrorBanner.Retry"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 5), "失败提醒没有保留在页面上")
+        XCTAssertTrue(viewTasks.exists, "失败提醒没有查看任务入口")
+        XCTAssertTrue(retry.exists, "可重试任务没有在持久提醒中显示重试入口")
+
+        Thread.sleep(forTimeInterval: 8.5)
+        XCTAssertTrue(banner.exists, "任务失败提醒在用户处理前自动消失")
+
+        viewTasks.tap()
+        XCTAssertTrue(app.navigationBars["任务"].waitForExistence(timeout: 10), "查看任务没有打开任务与检查点页面")
+        XCTAssertTrue(banner.exists, "打开任务页后失败原因不应被静默清除")
+    }
+
+    func testInvalidShortcutHandoffShowsVisibleFailure() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test-shortcut-failure"]
+        app.launch()
+
+        let alert = app.alerts["快捷指令未执行"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 20), "无效快捷指令请求没有显示失败原因")
+        XCTAssertTrue(
+            alert.staticTexts["快捷指令链接无效，任务未发送。请重新运行快捷指令。"].exists,
+            "错误提示没有说明任务未发送和重试方式"
+        )
+        alert.buttons["知道了"].tap()
+    }
+
     func testRepeatedRelaunchKeepsRootNavigationUsable() throws {
         let app = XCUIApplication()
 
