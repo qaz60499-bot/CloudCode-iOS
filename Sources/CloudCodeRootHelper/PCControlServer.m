@@ -480,6 +480,25 @@ static NSDictionary *CloudCodePCActionResponse(const char *executablePath, NSDic
     if ([operation isEqualToString:@"ocr-smoke"]) {
         return CloudCodePCOCRSmokeResponse(executablePath, request);
     }
+    if ([operation isEqualToString:@"inspector-runtime-status"] || [operation isEqualToString:@"reset-inspector-runtime"]) {
+        for (id key in request) {
+            if (![key isEqual:@"op"] && ![key isEqual:@"token"]) {
+                return @{@"ok": @NO, @"op": operation, @"error": @"unexpected-maintenance-parameter"};
+            }
+        }
+        BOOL reset = [operation isEqualToString:@"reset-inspector-runtime"];
+        NSString *path = [NSString stringWithUTF8String:executablePath ?: ""];
+        NSDictionary *capture = CloudCodePCRunCapturedWithTimeout(path,
+            @[@"inspector-runtime-json", reset ? @"reset" : @"observe"], 10000, NO);
+        NSString *output = [capture[@"stdout"] isKindOfClass:NSString.class] ? capture[@"stdout"] : @"";
+        NSData *data = [output dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = data.length <= 16384 ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *maintenance = [parsed isKindOfClass:NSDictionary.class] ? parsed : @{};
+        int code = [capture[@"code"] intValue];
+        return @{@"ok": @(code == 0 && [maintenance[@"ok"] boolValue]),
+                 @"op": operation, @"code": @(code), @"maintenance": maintenance,
+                 @"serverPid": @(getpid()), @"error": maintenance.count ? @"" : @"missing-maintenance-evidence"};
+    }
 
     NSArray<NSString *> *arguments = nil;
     if ([operation isEqualToString:@"tap"]) {
