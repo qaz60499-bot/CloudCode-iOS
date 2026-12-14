@@ -38,10 +38,20 @@ jobs:
       - name: Install pinned tool versions
         run: |
           set -euo pipefail
-          brew install xcodegen ldid-procursus cmake
-          xcodegen --version | grep -F '2.49.1'
+          curl --fail --location --silent --show-error \
+            --output "$RUNNER_TEMP/xcodegen-2.49.1.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          printf '%s  %s\n' \
+            '85A9FC411A8D0C1679093B9CD56F6CC4D6B360758EB8A0819CC730E10730F63B' \
+            "$RUNNER_TEMP/xcodegen-2.49.1.zip" | shasum -a 256 --check
+          ditto -x -k "$RUNNER_TEMP/xcodegen-2.49.1.zip" "$RUNNER_TEMP/xcodegen"
+          XCODEGEN_BIN="$RUNNER_TEMP/xcodegen/xcodegen/bin/xcodegen"
+          test -f "$XCODEGEN_BIN"
+          chmod +x "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" --version | grep -F '2.49.1'
+          echo "$RUNNER_TEMP/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
+          brew install ldid-procursus cmake
           brew list --versions ldid-procursus | grep -F '2.1.5-procursus8'
-
       - name: Set up pinned Go for iOS ipatool
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
