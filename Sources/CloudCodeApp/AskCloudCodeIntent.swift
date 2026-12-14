@@ -30,7 +30,7 @@ struct CloudCodeAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
             intent: AskCloudCodeIntent(),
-            phrases: ["让 \(.applicationName) 执行 \(\.$request)"],
+            phrases: ["让 \(.applicationName) 执行任务"],
             shortTitle: "Cloud Code 任务",
             systemImageName: "waveform"
         )
