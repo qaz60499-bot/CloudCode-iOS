@@ -1964,6 +1964,17 @@ private struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("IPA 获取") {
+                    NavigationLink {
+                        IPAAcquisitionView(model: model)
+                    } label: {
+                        Label("获取 App Store 历史版本 IPA", systemImage: "square.and.arrow.down")
+                    }
+                    Text("在手机上搜索、选择版本并下载；下载后可通过分享菜单存入文件或交给已安装的 IPA 安装器。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("推理后端") {
                     Picker("后端", selection: Binding(
                         get: { model.selectedProviderBackend },

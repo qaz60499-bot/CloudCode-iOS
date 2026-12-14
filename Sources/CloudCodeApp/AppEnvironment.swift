@@ -153,6 +153,7 @@ public final class CloudCodeViewModel: ObservableObject {
     private let appResolver: IOSAppResolver
     private let resourceResolver: ResourceResolver
     private let capabilityProbe: CapabilityProbe
+    private let ipaAcquisitionService: IPAAcquisitionService
     private let toolRegistry: ToolRegistry
     private let toolRouter: ToolRouter
     private let productionAXAcceptance: ProductionAXAcceptance
@@ -262,11 +263,15 @@ public final class CloudCodeViewModel: ObservableObject {
         let guiBackend = TrollStoreGUIBackend(diagnosticLogger: diagnosticLogStore)
         let cliRuntimeRoot = support.appendingPathComponent("CLI", isDirectory: true)
         let iosSystemRuntime = IOSSystemRuntime(runtimeRoot: cliRuntimeRoot)
+        let ipaDownloadsRoot = support.appendingPathComponent("Downloads/IPA", isDirectory: true)
+        let embeddedIPATool = EmbeddedIPATool(downloadsRoot: ipaDownloadsRoot)
+        let ipaAcquisitionService = IPAAcquisitionService(provider: embeddedIPATool, downloadsRoot: ipaDownloadsRoot)
         let probe = CapabilityProbe(
             appResolver: resolver,
             diagnosticLogger: diagnosticLogStore,
             guiCapabilityProvider: guiBackend,
-            cliCapabilityProvider: iosSystemRuntime
+            cliCapabilityProvider: iosSystemRuntime,
+            ipaAcquisitionProvider: embeddedIPATool
         )
         let resourceResolver = ResourceResolver(appResolver: resolver)
         let fileService = FileService()
@@ -305,7 +310,8 @@ public final class CloudCodeViewModel: ObservableObject {
             approval: approval,
             audit: audit,
             resourceIndex: resourceIndex,
-            appKnowledgeRegistry: appKnowledge
+            appKnowledgeRegistry: appKnowledge,
+            ipaAcquisitionService: ipaAcquisitionService
         )
         let attachmentRoot = support.appendingPathComponent("Attachments", isDirectory: true)
         let gui = GUIFallbackExecutor(
@@ -457,6 +463,7 @@ public final class CloudCodeViewModel: ObservableObject {
         self.appResolver = resolver
         self.resourceResolver = resourceResolver
         self.capabilityProbe = probe
+        self.ipaAcquisitionService = ipaAcquisitionService
         self.toolRegistry = registry
         self.toolRouter = router
         self.productionAXAcceptance = ProductionAXAcceptance(router: router, backend: guiBackend, cliRuntime: iosSystemRuntime, cliRoot: cliRuntimeRoot)
@@ -2944,6 +2951,55 @@ public final class CloudCodeViewModel: ObservableObject {
                 lastError = String(describing: error)
             }
         }
+    }
+
+    public func ipaAcquisitionCapability() async -> IPAAcquisitionCapability {
+        let service = ipaAcquisitionService
+        return await Task.detached(priority: .utility) {
+            await service.capability()
+        }.value
+    }
+
+    public func ipaAcquisitionAccountInfo() async throws -> IPAAccountInfo {
+        let service = ipaAcquisitionService
+        return try await Task.detached(priority: .utility) {
+            try await service.accountInfo()
+        }.value
+    }
+
+    public func authenticateIPAAccount(email: String, password: String, authenticationCode: String? = nil) async throws -> IPAAccountInfo {
+        let service = ipaAcquisitionService
+        return try await Task.detached(priority: .userInitiated) {
+            try await service.authenticate(email: email, password: password, authenticationCode: authenticationCode)
+        }.value
+    }
+
+    public func searchIPAApps(_ request: IPASearchRequest) async throws -> [IPAAppSearchResult] {
+        let service = ipaAcquisitionService
+        return try await Task.detached(priority: .utility) {
+            try await service.search(request)
+        }.value
+    }
+
+    public func ipaVersions(_ request: IPAVersionsRequest) async throws -> [IPAVersionInfo] {
+        let service = ipaAcquisitionService
+        return try await Task.detached(priority: .utility) {
+            try await service.versions(request)
+        }.value
+    }
+
+    public func downloadIPA(_ request: IPADownloadRequest) async throws -> IPADownloadReceipt {
+        let service = ipaAcquisitionService
+        return try await Task.detached(priority: .userInitiated) {
+            try await service.download(request)
+        }.value
+    }
+
+    public func revokeIPAAccount() async throws {
+        let service = ipaAcquisitionService
+        try await Task.detached(priority: .userInitiated) {
+            try await service.revoke()
+        }.value
     }
 
     public func refreshCapabilities() {

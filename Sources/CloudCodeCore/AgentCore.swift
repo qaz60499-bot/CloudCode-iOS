@@ -4122,6 +4122,14 @@ public actor AgentCore {
             return ToolArgumentSpec(properties: ["bundleId": "string"], required: ["bundleId"])
         case "apps.openURL":
             return ToolArgumentSpec(properties: ["bundleId": "string", "url": "string"], required: ["bundleId", "url"])
+        case "ipa.accountInfo", "ipa.revoke":
+            return ToolArgumentSpec(properties: [:], required: [])
+        case "ipa.search":
+            return ToolArgumentSpec(properties: ["term": "string", "limit": "number"], required: ["term"])
+        case "ipa.versions":
+            return ToolArgumentSpec(properties: ["bundleId": "string", "appId": "number"], required: [])
+        case "ipa.download":
+            return ToolArgumentSpec(properties: ["bundleId": "string", "appId": "number", "externalVersionId": "string"], required: [])
         case "files.list", "files.read", "files.inspectDocument", "files.share", "files.stat", "files.metadata", "ipa.inspect", "ipa.install", "plist.read", "plist.metadata", "json.read", "sqlite.tables":
             return ToolArgumentSpec(properties: ["path": "string"], required: ["path"])
         case "container.list":

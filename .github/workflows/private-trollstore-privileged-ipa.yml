@@ -55,9 +55,15 @@ jobs:
       - name: Install pinned tool versions
         run: |
           set -euo pipefail
-          brew install xcodegen ldid-procursus
+          brew install xcodegen ldid-procursus cmake
           xcodegen --version | grep -F '2.46.0'
           brew list --versions ldid-procursus | grep -F '2.1.5-procursus7'
+
+      - name: Set up pinned Go for iOS ipatool
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.12'
+          cache: false
 
       - name: Resolve and test core package
         run: |
@@ -81,6 +87,13 @@ jobs:
             -derivedDataPath build/PrivilegedDerivedData \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Build and embed CloudCodeIPATool
+        run: |
+          set -euo pipefail
+          APP_PATH="build/PrivilegedDerivedData/Build/Products/Release-iphoneos/CloudCode.app"
+          test -d "$APP_PATH"
+          bash scripts/build_cloudcode_ipatool.sh "$APP_PATH/CloudCodeIPATool"
 
       - name: Embed private Provider bootstrap
         env:

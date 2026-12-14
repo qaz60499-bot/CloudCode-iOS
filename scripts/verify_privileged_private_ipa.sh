@@ -27,6 +27,16 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 unzip -q "$IPA_PATH" -d "$TMP_DIR"
 APP_PATH="$(find "$TMP_DIR/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
 BOOTSTRAP="$APP_PATH/CloudCode-Provider-Bootstrap.json"
+IPA_TOOL="$APP_PATH/CloudCodeIPATool"
+
+if [[ ! -x "$IPA_TOOL" ]] || ! grep -aFq 'cloudcode-ipatool-protocol=1' "$IPA_TOOL"; then
+  echo "FAIL: privileged private IPA is missing the pinned CloudCodeIPATool stdin-protocol executable" >&2
+  exit 14
+fi
+if ! lipo -verify_arch arm64 "$IPA_TOOL" >/dev/null 2>&1; then
+  echo "FAIL: privileged private IPA CloudCodeIPATool is not arm64" >&2
+  exit 15
+fi
 
 if [[ ! -f "$BOOTSTRAP" ]]; then
   echo "FAIL: private Provider bootstrap missing from privileged IPA" >&2

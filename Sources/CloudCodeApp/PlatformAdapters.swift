@@ -741,6 +741,132 @@ enum EmbeddedRootHelper {
     }
 }
 
+public struct EmbeddedIPATool: IPAAcquisitionProviding, IPAAuthenticationProviding, Sendable {
+    public static let executableName = "CloudCodeIPATool"
+    public static let expectedProtocolMarker = "cloudcode-ipatool-protocol=1"
+
+    private let executableURL: URL
+    private let downloadsRoot: URL
+    private let fileManager: FileManager
+
+    public init(
+        downloadsRoot: URL,
+        executableURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) {
+        self.executableURL = executableURL ?? Bundle.main.bundleURL.appendingPathComponent(Self.executableName, isDirectory: false)
+        self.downloadsRoot = downloadsRoot.standardizedFileURL
+        self.fileManager = fileManager
+    }
+
+    public func acquisitionCapability() async -> IPAAcquisitionCapability {
+        guard fileManager.isExecutableFile(atPath: executableURL.path) else {
+            return IPAAcquisitionCapability(
+                available: false,
+                detail: "当前公共构建未嵌入 CloudCodeIPATool；需要私有 macOS CI 构建后才能在手机上获取 App Store IPA。",
+                supportedOperations: []
+            )
+        }
+        guard let data = try? Data(contentsOf: executableURL, options: [.mappedIfSafe]),
+              data.range(of: Data(Self.expectedProtocolMarker.utf8)) != nil else {
+            return IPAAcquisitionCapability(available: false, detail: "CloudCodeIPATool 存在但协议 marker 不匹配，拒绝执行。", supportedOperations: [])
+        }
+        return IPAAcquisitionCapability(
+            available: true,
+            detail: "已发现固定协议版本的 CloudCodeIPATool；认证仍只接受手机端安全输入。",
+            supportedOperations: ["accountInfo", "search", "versions", "download", "revoke"]
+        )
+    }
+
+    public func login(_ input: IPAAuthenticationInput) async throws -> IPAAccountInfo {
+        let invocation = IPAToolCommandBuilder.login(input)
+        let output = try run(invocation, timeout: 180)
+        return try maskedAccount(IPAToolOutputParser.accountInfo(from: output))
+    }
+
+    public func accountInfo() async throws -> IPAAccountInfo {
+        let output = try run(IPAToolCommandBuilder.accountInfo(), timeout: 30)
+        return try maskedAccount(IPAToolOutputParser.accountInfo(from: output))
+    }
+
+    public func search(_ request: IPASearchRequest) async throws -> [IPAAppSearchResult] {
+        try IPAToolOutputParser.search(from: run(try IPAToolCommandBuilder.search(request), timeout: 90))
+    }
+
+    public func versions(_ request: IPAVersionsRequest) async throws -> [IPAVersionInfo] {
+        try IPAToolOutputParser.versions(from: run(try IPAToolCommandBuilder.versions(request), timeout: 120))
+    }
+
+    public func download(_ request: IPADownloadRequest, destination: URL) async throws -> IPARawDownloadResult {
+        try fileManager.createDirectory(at: downloadsRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let root = try PathGuard().validate(target: downloadsRoot, allowedRoot: nil, rejectSymlink: true, fileManager: fileManager)
+        let guardedDestination = try PathGuard().validate(target: destination, allowedRoot: root, rejectSymlink: true, fileManager: fileManager)
+        guard guardedDestination.deletingLastPathComponent().standardizedFileURL.path == root.path,
+              !fileManager.fileExists(atPath: guardedDestination.path) else {
+            throw IPAAcquisitionError.destinationOutsideManagedRoot
+        }
+        let invocation = try IPAToolCommandBuilder.download(request, destination: guardedDestination)
+        return try IPAToolOutputParser.download(
+            from: run(invocation, timeout: 1_800),
+            expectedExternalVersionIdentifier: request.externalVersionIdentifier
+        )
+    }
+
+    public func revoke() async throws {
+        try IPAToolOutputParser.revoke(from: run(IPAToolCommandBuilder.revoke(), timeout: 60))
+    }
+
+    private func run(_ invocation: IPAToolInvocation, timeout: TimeInterval) throws -> String {
+        guard fileManager.isExecutableFile(atPath: executableURL.path) else {
+            throw IPAAcquisitionError.unavailable("CloudCodeIPATool 未嵌入或不可执行")
+        }
+        var standardOutput: NSString?
+        var standardError: NSString?
+        let code: Int
+        if let standardInput = invocation.standardInput {
+            guard standardInput.count <= 64 * 1024 else {
+                throw IPAAcquisitionError.invalidArgument("认证输入过大")
+            }
+            code = CloudCodeSpawnHelperWithSeparatedOutputAndInput(
+                executableURL.path,
+                invocation.arguments,
+                false,
+                timeout,
+                standardInput,
+                &standardOutput,
+                &standardError
+            )
+        } else {
+            code = CloudCodeSpawnHelperWithSeparatedOutput(
+                executableURL.path,
+                invocation.arguments,
+                false,
+                timeout,
+                &standardOutput,
+                &standardError
+            )
+        }
+        let stdout = (standardOutput as String?)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stderr = (standardError as String?)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard code == 0 else {
+            if invocation.standardInput != nil {
+                throw IPAAcquisitionError.commandFailed(code, "App Store 登录失败；请检查账户、网络或验证码。输入内容不会写入诊断。")
+            }
+            throw IPAAcquisitionError.commandFailed(code, String((stderr.isEmpty ? stdout : stderr).prefix(4_096)))
+        }
+        return stdout.isEmpty ? stderr : stdout
+    }
+
+    private func maskedAccount(_ account: IPAAccountInfo) throws -> IPAAccountInfo {
+        guard let email = account.email, !email.isEmpty else { return account }
+        let pieces = email.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        guard pieces.count == 2 else { return IPAAccountInfo(displayName: account.displayName, email: "已登录") }
+        let local = String(pieces[0])
+        let visible = local.prefix(1)
+        return IPAAccountInfo(displayName: account.displayName, email: "\(visible)***@\(pieces[1])")
+    }
+}
+
 public actor IOSAppResolver: AppContainerResolving, AppIntrospectionProviding, AppEnumerationCapabilityProviding, AppUninstallCapabilityProviding, RootHelperCapabilityProviding, IPAInstallationCapabilityProviding, PrivilegedFilesystemCapabilityProviding, AppLifecycleCapabilityProviding {
     private var cachedApps: [ResourceNode] = []
     private var bundlePaths: [String: String] = [:]
@@ -1458,6 +1584,7 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
     private let resourceIndex: ProgressiveResourceIndex?
     private let appKnowledgeRegistry: AppKnowledgeRegistry?
     private let ipaService: IPAService
+    private let ipaAcquisitionService: IPAAcquisitionService?
 
     public init(
         appResolver: IOSAppResolver,
@@ -1466,7 +1593,8 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
         audit: AuditLogStore,
         resourceIndex: ProgressiveResourceIndex? = nil,
         appKnowledgeRegistry: AppKnowledgeRegistry? = nil,
-        ipaService: IPAService = IPAService()
+        ipaService: IPAService = IPAService(),
+        ipaAcquisitionService: IPAAcquisitionService? = nil
     ) {
         self.appResolver = appResolver
         self.policy = policy
@@ -1475,6 +1603,7 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
         self.resourceIndex = resourceIndex
         self.appKnowledgeRegistry = appKnowledgeRegistry
         self.ipaService = ipaService
+        self.ipaAcquisitionService = ipaAcquisitionService
     }
 
     public func allowsDeferredCapabilityAttempt(
@@ -1507,6 +1636,8 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
         case "ipa.install":
             let status = capabilities.status("ipa.install")
             return status == .available || status == .deviceValidationRequired
+        case "ipa.accountInfo", "ipa.search", "ipa.versions", "ipa.download", "ipa.revoke":
+            return ipaAcquisitionService != nil && capabilities.status("ipa.acquire") == .available
         default: return false
         }
     }
@@ -1573,6 +1704,10 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
                     failures: outcome.success ? [] : [outcome.detail]
                 )
             )
+        }
+
+        if ["ipa.accountInfo", "ipa.search", "ipa.versions", "ipa.download", "ipa.revoke"].contains(call.name) {
+            return try await executeIPAAcquisition(call, descriptor: descriptor, context: context)
         }
 
         guard let bundleID = call.arguments["bundleId"], Self.isValidBundleIdentifier(bundleID) else {
@@ -1791,6 +1926,175 @@ public struct IOSPrivateAppExecutor: DeferredCapabilitySelfValidatingToolExecuto
             ],
             verification: verification
         )
+    }
+
+    private func executeIPAAcquisition(
+        _ call: ToolCall,
+        descriptor: ToolDescriptor,
+        context: ToolExecutionContext
+    ) async throws -> ToolResult {
+        guard let service = ipaAcquisitionService else {
+            throw ToolRouterError.noExecutionRoute("App Store IPA 获取适配器未连接")
+        }
+
+        let bundleID = call.arguments["bundleId"]
+        let appID = call.arguments["appId"].flatMap(Int64.init)
+        let appTarget = bundleID ?? appID.map { String($0) } ?? "App Store"
+        var auditTarget = appTarget
+        let result: ToolResult
+
+        switch call.name {
+        case "ipa.accountInfo":
+            let account = try await service.accountInfo()
+            let safeAccount = IPAAccountInfo(displayName: nil, email: Self.maskedIPAEmail(account.email))
+            result = ToolResult(
+                toolCallID: call.id,
+                success: true,
+                summary: "已读取 App Store 获取账号状态（邮箱已遮罩）",
+                payload: ["accountJSON": try Self.encodedIPAAcquisitionJSON(safeAccount)]
+            )
+            auditTarget = "local App Store account"
+        case "ipa.search":
+            guard let term = call.arguments["term"] else {
+                throw ToolRouterError.noExecutionRoute("ipa.search requires term")
+            }
+            let limit: Int
+            if let rawLimit = call.arguments["limit"] {
+                guard let parsedLimit = Int(rawLimit), (1...20).contains(parsedLimit) else {
+                    throw ToolRouterError.noExecutionRoute("ipa.search limit must be between 1 and 20")
+                }
+                limit = parsedLimit
+            } else {
+                limit = 8
+            }
+            let matches = try await service.search(IPASearchRequest(term: term, limit: limit))
+            result = ToolResult(
+                toolCallID: call.id,
+                success: true,
+                summary: "App Store 搜索完成，共找到 \(matches.count) 个 iPhone App",
+                payload: ["resultsJSON": try Self.encodedIPAAcquisitionJSON(matches)]
+            )
+            auditTarget = "App Store catalog"
+        case "ipa.versions":
+            guard bundleID != nil || (appID ?? 0) > 0 else {
+                throw ToolRouterError.noExecutionRoute("ipa.versions requires bundleId or positive appId")
+            }
+            let versions = try await service.versions(IPAVersionsRequest(bundleIdentifier: bundleID, appID: appID))
+            result = ToolResult(
+                toolCallID: call.id,
+                success: true,
+                summary: "已读取 \(versions.count) 个历史版本；下载时请使用原始 externalVersionIdentifier",
+                payload: ["versionsJSON": try Self.encodedIPAAcquisitionJSON(versions)]
+            )
+        case "ipa.download":
+            guard bundleID != nil || (appID ?? 0) > 0 else {
+                throw ToolRouterError.noExecutionRoute("ipa.download requires bundleId or positive appId")
+            }
+            let request = IPADownloadRequest(
+                bundleIdentifier: bundleID,
+                appID: appID,
+                externalVersionIdentifier: call.arguments["externalVersionId"],
+                purchaseIfNeeded: false
+            )
+            let destination = try service.destination(for: request)
+            let decision = policy.decision(mode: context.permissionMode, tool: descriptor, targetPath: destination.path)
+            if decision == .deny { throw TransactionError.confirmationDenied }
+            if decision == .requireConfirmation {
+                let preview = ApprovalPreview(
+                    title: "下载 App Store IPA",
+                    target: "\(appTarget) · \(request.externalVersionIdentifier ?? "当前版本")",
+                    reason: "仅下载到 Cloud Code 管理的 IPA 目录；不会自动购买或安装。",
+                    plan: ["确认 App 与原始历史版本 ID", "下载到应用私有 IPA 目录", "校验 Bundle ID、arm64 架构和 SHA-256"],
+                    risk: descriptor.risk
+                )
+                guard await approval.requestApproval(preview) else { throw TransactionError.confirmationDenied }
+            }
+            let receipt = try await service.download(request)
+            let architectures = receipt.inspection.architectures.sorted().joined(separator: ",")
+            let versionIdentifierVerification = receipt.versionIdentifierVerification
+            let versionIdentifierCheck: String
+            switch versionIdentifierVerification {
+            case .notRequested:
+                versionIdentifierCheck = "未指定历史版本 ID"
+            case .confirmed:
+                versionIdentifierCheck = "所选版本 ID 与上游回执一致"
+            case .notReported:
+                versionIdentifierCheck = "上游未回传解析后的版本 ID；已按所选 ID 发起下载，但无法独立确认"
+            case .mismatched:
+                versionIdentifierCheck = "上游回执版本 ID 与所选 ID 不匹配"
+            }
+            let versionIdentifierVerified = versionIdentifierVerification == .notRequested || versionIdentifierVerification == .confirmed
+            result = ToolResult(
+                toolCallID: call.id,
+                success: true,
+                summary: versionIdentifierVerified
+                    ? "IPA 下载并校验完成：\(receipt.inspection.displayName ?? appTarget) \(receipt.inspection.version ?? "")"
+                    : "IPA 已下载且文件校验通过，但所选历史版本 ID 未获上游回执确认",
+                payload: [
+                    "filePath": receipt.filePath,
+                    "sha256": receipt.sha256,
+                    "bundleId": receipt.inspection.bundleIdentifier ?? "",
+                    "version": receipt.inspection.version ?? "",
+                    "build": receipt.inspection.build ?? "",
+                    "externalVersionId": receipt.resolvedExternalVersionIdentifier ?? "",
+                    "requestedExternalVersionId": receipt.requestedExternalVersionIdentifier ?? "",
+                    "versionIdentifierVerification": versionIdentifierVerification.rawValue,
+                    "architectures": architectures,
+                    "purchased": "false"
+                ],
+                verification: VerificationResult(
+                    passed: versionIdentifierVerified,
+                    checks: ["下载文件位于 Cloud Code 管理目录", "IPA 归档及 Bundle ID 校验通过", "包含 arm64 架构", "SHA-256 文件指纹已计算", versionIdentifierCheck]
+                )
+            )
+            auditTarget = destination.path
+        case "ipa.revoke":
+            let decision = policy.decision(mode: context.permissionMode, tool: descriptor, targetPath: "local App Store credentials")
+            if decision == .deny { throw TransactionError.confirmationDenied }
+            if decision == .requireConfirmation {
+                let preview = ApprovalPreview(
+                    title: "撤销 App Store 下载凭证",
+                    target: "本机 App Store 获取账号",
+                    reason: "将移除本机 IPA 获取工具保存的登录状态；不会影响 Apple ID 本身。",
+                    plan: ["确认本机账号凭证目标", "调用固定协议的 revoke 操作", "只报告撤销是否成功"],
+                    risk: descriptor.risk
+                )
+                guard await approval.requestApproval(preview) else { throw TransactionError.confirmationDenied }
+            }
+            try await service.revoke()
+            result = ToolResult(toolCallID: call.id, success: true, summary: "已撤销本机 App Store IPA 获取登录状态")
+            auditTarget = "local App Store account"
+        default:
+            throw ToolRouterError.noExecutionRoute(call.name)
+        }
+
+        try await audit.append(AuditEvent(
+            sessionID: call.sessionID,
+            toolCallID: call.id,
+            action: call.name,
+            target: auditTarget,
+            risk: descriptor.risk,
+            result: result.success ? "completed" : "failed",
+            detail: ["summary": result.summary]
+        ))
+        return result
+    }
+
+    private static func encodedIPAAcquisitionJSON<Value: Encodable>(_ value: Value) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(value)
+        guard data.count <= 256 * 1024 else {
+            throw ToolRouterError.noExecutionRoute("IPA 获取结果超过输出限制")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func maskedIPAEmail(_ email: String?) -> String? {
+        guard let email, !email.isEmpty else { return nil }
+        let pieces = email.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        guard pieces.count == 2 else { return "已登录" }
+        return "\(pieces[0].prefix(1))***@\(pieces[1])"
     }
 
     private static func isValidBundleIdentifier(_ value: String) -> Bool {

@@ -9,6 +9,7 @@
 #import <spawn.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/socket.h>
 #import <sys/wait.h>
 #import <time.h>
 #import <unistd.h>
@@ -149,6 +150,7 @@ static NSInteger CloudCodeSpawnHelperInternal(
     NSArray<NSString *> *arguments,
     BOOL asRoot,
     NSTimeInterval timeout,
+    NSData * _Nullable standardInputData,
     NSString * _Nullable * _Nullable standardOutput,
     NSString * _Nullable * _Nullable standardError,
     BOOL (^ _Nullable cancellationPredicate)(void)
@@ -232,14 +234,25 @@ static NSInteger CloudCodeSpawnHelperInternal(
         return -1200 - actionsInit;
     }
 
+    int stdinPipe[2] = {-1, -1};
     int stdoutPipe[2] = {-1, -1};
     int stderrPipe[2] = {-1, -1};
+    BOOL provideStdin = standardInputData != nil;
     BOOL captureStdout = standardOutput != NULL;
     BOOL captureStderr = standardError != NULL;
     BOOL captureOutput = captureStdout || captureStderr;
     NSInteger earlyFailure = 0;
 
-    if (captureStdout && pipe(stdoutPipe) != 0) {
+    if (provideStdin && socketpair(AF_UNIX, SOCK_STREAM, 0, stdinPipe) != 0) {
+        earlyFailure = -6000 - errno;
+    }
+    if (earlyFailure == 0 && provideStdin) {
+        int noSignal = 1;
+        if (setsockopt(stdinPipe[1], SOL_SOCKET, SO_NOSIGPIPE, &noSignal, sizeof(noSignal)) != 0) {
+            earlyFailure = -6000 - errno;
+        }
+    }
+    if (earlyFailure == 0 && captureStdout && pipe(stdoutPipe) != 0) {
         earlyFailure = -6000 - errno;
     }
     if (earlyFailure == 0 && captureStderr && pipe(stderrPipe) != 0) {
@@ -247,7 +260,12 @@ static NSInteger CloudCodeSpawnHelperInternal(
     }
     if (earlyFailure == 0 && captureOutput) {
         int actionError = 0;
-        if (captureStdout) {
+        if (provideStdin) {
+            actionError = posix_spawn_file_actions_adddup2(&actions, stdinPipe[0], STDIN_FILENO);
+            if (actionError == 0) { actionError = posix_spawn_file_actions_addclose(&actions, stdinPipe[0]); }
+            if (actionError == 0) { actionError = posix_spawn_file_actions_addclose(&actions, stdinPipe[1]); }
+        }
+        if (actionError == 0 && captureStdout) {
             actionError = posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], STDOUT_FILENO);
             if (actionError == 0) { actionError = posix_spawn_file_actions_addclose(&actions, stdoutPipe[0]); }
             if (actionError == 0) { actionError = posix_spawn_file_actions_addclose(&actions, stdoutPipe[1]); }
@@ -319,6 +337,30 @@ static NSInteger CloudCodeSpawnHelperInternal(
             int waitErrorKillResult = 0;
             int waitErrorKillErrno = 0;
             int waitError = 0;
+            int inputWriteError = 0;
+            if (provideStdin) {
+                close(stdinPipe[0]);
+                stdinPipe[0] = -1;
+                const uint8_t *inputBytes = standardInputData.bytes;
+                NSUInteger inputOffset = 0;
+                while (inputOffset < standardInputData.length) {
+                    ssize_t written = write(stdinPipe[1], inputBytes + inputOffset, standardInputData.length - inputOffset);
+                    if (written > 0) {
+                        inputOffset += (NSUInteger)written;
+                    } else if (written < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        inputWriteError = written == 0 ? EIO : errno;
+                        break;
+                    }
+                }
+                close(stdinPipe[1]);
+                stdinPipe[1] = -1;
+                if (inputWriteError != 0) {
+                    result = -9000 - inputWriteError;
+                    diagnosticSuffix = [NSString stringWithFormat:@"helper stdin write failed errno=%d", inputWriteError];
+                }
+            }
             if (captureStdout) {
                 close(stdoutPipe[1]);
                 stdoutPipe[1] = -1;
@@ -544,6 +586,8 @@ static NSInteger CloudCodeSpawnHelperInternal(
         if (text.length > 0) { *standardError = text; }
     }
 
+    if (stdinPipe[0] >= 0) { close(stdinPipe[0]); }
+    if (stdinPipe[1] >= 0) { close(stdinPipe[1]); }
     if (stdoutPipe[0] >= 0) { close(stdoutPipe[0]); }
     if (stdoutPipe[1] >= 0) { close(stdoutPipe[1]); }
     if (stderrPipe[0] >= 0) { close(stderrPipe[0]); }
@@ -556,14 +600,14 @@ static NSInteger CloudCodeSpawnHelperInternal(
 
 NSInteger CloudCodeSpawnRootHelper(NSString *path, NSArray<NSString *> *arguments)
 {
-    return CloudCodeSpawnHelperInternal(path, arguments, YES, CLOUDCODE_HELPER_DEFAULT_TIMEOUT, NULL, NULL, nil);
+    return CloudCodeSpawnHelperInternal(path, arguments, YES, CLOUDCODE_HELPER_DEFAULT_TIMEOUT, nil, NULL, NULL, nil);
 }
 
 NSInteger CloudCodeSpawnRootHelperWithOutput(NSString *path, NSArray<NSString *> *arguments, NSString * _Nullable * _Nullable diagnostic)
 {
     NSString *standardOutput = nil;
     NSString *standardError = nil;
-    NSInteger result = CloudCodeSpawnHelperInternal(path, arguments, YES, CLOUDCODE_HELPER_DEFAULT_TIMEOUT, &standardOutput, &standardError, nil);
+    NSInteger result = CloudCodeSpawnHelperInternal(path, arguments, YES, CLOUDCODE_HELPER_DEFAULT_TIMEOUT, nil, &standardOutput, &standardError, nil);
     if (diagnostic) {
         NSString *combined = CloudCodeCombinedOutput(standardOutput, standardError);
         if (combined.length > 0) { *diagnostic = combined; }
@@ -575,7 +619,7 @@ NSInteger CloudCodeSpawnHelperWithOutput(NSString *path, NSArray<NSString *> *ar
 {
     NSString *standardOutput = nil;
     NSString *standardError = nil;
-    NSInteger result = CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, &standardOutput, &standardError, nil);
+    NSInteger result = CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, nil, &standardOutput, &standardError, nil);
     if (diagnostic) {
         NSString *combined = CloudCodeCombinedOutput(standardOutput, standardError);
         if (combined.length > 0) { *diagnostic = combined; }
@@ -585,10 +629,15 @@ NSInteger CloudCodeSpawnHelperWithOutput(NSString *path, NSArray<NSString *> *ar
 
 NSInteger CloudCodeSpawnHelperWithSeparatedOutput(NSString *path, NSArray<NSString *> *arguments, BOOL asRoot, NSTimeInterval timeout, NSString * _Nullable * _Nullable standardOutput, NSString * _Nullable * _Nullable standardError)
 {
-    return CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, standardOutput, standardError, nil);
+    return CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, nil, standardOutput, standardError, nil);
+}
+
+NSInteger CloudCodeSpawnHelperWithSeparatedOutputAndInput(NSString *path, NSArray<NSString *> *arguments, BOOL asRoot, NSTimeInterval timeout, NSData * _Nullable standardInputData, NSString * _Nullable * _Nullable standardOutput, NSString * _Nullable * _Nullable standardError)
+{
+    return CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, standardInputData, standardOutput, standardError, nil);
 }
 
 NSInteger CloudCodeSpawnHelperWithSeparatedOutputCancellable(NSString *path, NSArray<NSString *> *arguments, BOOL asRoot, NSTimeInterval timeout, BOOL (^ _Nullable cancellationPredicate)(void), NSString * _Nullable * _Nullable standardOutput, NSString * _Nullable * _Nullable standardError)
 {
-    return CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, standardOutput, standardError, cancellationPredicate);
+    return CloudCodeSpawnHelperInternal(path, arguments, asRoot, timeout, nil, standardOutput, standardError, cancellationPredicate);
 }

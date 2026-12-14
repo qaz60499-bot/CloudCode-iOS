@@ -26,6 +26,7 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
     private let diagnosticLogger: DiagnosticLogStore?
     private let guiCapabilityProvider: (any GUIAutomationCapabilityProviding)?
     private let cliCapabilityProvider: (any CLICommandCapabilityProviding)?
+    private let ipaAcquisitionProvider: (any IPAAcquisitionProviding)?
 
     public init(
         appResolver: AppContainerResolving,
@@ -33,7 +34,8 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
         homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
         diagnosticLogger: DiagnosticLogStore? = nil,
         guiCapabilityProvider: (any GUIAutomationCapabilityProviding)? = nil,
-        cliCapabilityProvider: (any CLICommandCapabilityProviding)? = nil
+        cliCapabilityProvider: (any CLICommandCapabilityProviding)? = nil,
+        ipaAcquisitionProvider: (any IPAAcquisitionProviding)? = nil
     ) {
         self.appResolver = appResolver
         self.fileManager = fileManager
@@ -41,6 +43,7 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
         self.diagnosticLogger = diagnosticLogger
         self.guiCapabilityProvider = guiCapabilityProvider
         self.cliCapabilityProvider = cliCapabilityProvider
+        self.ipaAcquisitionProvider = ipaAcquisitionProvider
     }
 
     public func probeStartupSafe() async -> CapabilityProfile {
@@ -109,6 +112,18 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
         records.append(record("automation.gui", .automation, deferredGUIStatus, deferredGUIDetail))
         records.append(record("ipa.inspect", .ipa, .available,
                               "ZIP/Info.plist inspection is implemented in-process."))
+        if let ipaAcquisitionProvider {
+            let acquisition = await ipaAcquisitionProvider.acquisitionCapability()
+            records.append(record(
+                "ipa.acquire",
+                .ipa,
+                acquisition.available ? .available : .unavailable,
+                acquisition.detail
+            ))
+        } else {
+            records.append(record("ipa.acquire", .ipa, .unavailable,
+                                  "No App Store IPA acquisition adapter is connected in this build."))
+        }
         records.append(record("ipa.decrypt", .ipa, .unavailable,
                               "No IPA decryption executor is connected in the current build."))
         if appResolver is any IPAInstallationCapabilityProviding {
@@ -391,6 +406,18 @@ public struct CapabilityProbe: CapabilityProbing, @unchecked Sendable {
 
         records.append(record("ipa.inspect", .ipa, .available,
                               "ZIP/Info.plist inspection is implemented in-process."))
+        if let ipaAcquisitionProvider {
+            let acquisition = await ipaAcquisitionProvider.acquisitionCapability()
+            records.append(record(
+                "ipa.acquire",
+                .ipa,
+                acquisition.available ? .available : .unavailable,
+                acquisition.detail
+            ))
+        } else {
+            records.append(record("ipa.acquire", .ipa, .unavailable,
+                                  "No App Store IPA acquisition adapter is connected in this build."))
+        }
         records.append(record("ipa.decrypt", .ipa, .unavailable,
                               "No IPA decryption executor is connected in the current build."))
         if let installer = appResolver as? any IPAInstallationCapabilityProviding {
