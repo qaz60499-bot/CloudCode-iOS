@@ -1505,6 +1505,123 @@ static BOOL HasProcessInspectionBackend(void)
     return ProcListAllPids() != NULL && ProcPidPath() != NULL;
 }
 
+// Explicit authenticated maintenance only. Never called by perception or GUI input.
+// Names, executable roots and signals are fixed here; no caller-supplied PID/path.
+static BOOL IsInspectorServiceExecutable(NSString *path, NSString *service)
+{
+    if (!path.length || ![path isEqualToString:path.stringByStandardizingPath]) { return NO; }
+    NSString *name = path.lastPathComponent;
+    BOOL matchingName = [name isEqualToString:service]
+        || ([service isEqualToString:@"AccessibilityUIServer"]
+            && [name isEqualToString:@"com.apple.accessibility.AccessibilityUIServer"]);
+    BOOL systemPath = [path hasPrefix:@"/System/Library/"]
+        || ([service isEqualToString:@"axauditd"] && [path isEqualToString:@"/usr/libexec/axauditd"]);
+    struct stat metadata = {0};
+    return matchingName && systemPath
+        && stat(path.fileSystemRepresentation, &metadata) == 0
+        && S_ISREG(metadata.st_mode) && metadata.st_uid == 0;
+}
+
+static NSDictionary *InspectorServiceSnapshot(NSString **error)
+{
+    CloudCodeProcListAllPidsFn listPids = ProcListAllPids();
+    CloudCodeProcPidPathFn pidPath = ProcPidPath();
+    if (!listPids || !pidPath) { if (error) { *error = @"missing-process-backend"; } return nil; }
+    pid_t pids[4096] = {0};
+    int count = listPids(pids, sizeof(pids));
+    if (count <= 0 || count > 4096) { if (error) { *error = @"incomplete-process-snapshot"; } return nil; }
+    NSArray<NSString *> *services = @[@"axauditd", @"AccessibilityUIServer"];
+    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+    for (NSString *service in services) { snapshot[service] = @{@"pid": @0, @"path": @""}; }
+    for (int index = 0; index < count; index++) {
+        pid_t pid = pids[index];
+        if (pid <= 1 || pid == getpid()) { continue; }
+        char buffer[CLOUDCODE_PROC_PATH_MAX] = {0};
+        if (pidPath(pid, buffer, sizeof(buffer)) <= 0) { continue; }
+        NSString *path = [NSString stringWithUTF8String:buffer];
+        NSString *name = path.lastPathComponent;
+        for (NSString *service in services) {
+            if (![name isEqualToString:service]
+                && !([service isEqualToString:@"AccessibilityUIServer"]
+                     && [name isEqualToString:@"com.apple.accessibility.AccessibilityUIServer"])) { continue; }
+            if (!IsInspectorServiceExecutable(path, service)) {
+                if (error) { *error = [service stringByAppendingString:@":untrusted-executable"]; }
+                return nil;
+            }
+            if ([snapshot[service][@"pid"] intValue] != 0) {
+                if (error) { *error = [service stringByAppendingString:@":ambiguous-processes"]; }
+                return nil;
+            }
+            snapshot[service] = @{@"pid": @(pid), @"path": path};
+        }
+    }
+    return snapshot.copy;
+}
+
+static BOOL InspectorOriginalProcessGone(NSDictionary *record)
+{
+    pid_t pid = [record[@"pid"] intValue];
+    if (pid <= 1) { return YES; }
+    char buffer[CLOUDCODE_PROC_PATH_MAX] = {0};
+    if (ProcPidPath()(pid, buffer, sizeof(buffer)) > 0) {
+        return ![[NSString stringWithUTF8String:buffer] isEqualToString:record[@"path"]];
+    }
+    // An unreadable live process is not proof of exit.
+    return kill(pid, 0) == -1 && errno == ESRCH;
+}
+
+static int InspectorRuntimeMaintenanceJSON(BOOL reset)
+{
+    NSString *error = nil;
+    if (getuid() != 0 || geteuid() != 0) { error = @"root-required"; }
+    NSDictionary *before = error ? nil : InspectorServiceSnapshot(&error);
+    NSMutableDictionary *signals = [NSMutableDictionary dictionary];
+    if (!error && reset) {
+        for (NSString *service in @[@"axauditd", @"AccessibilityUIServer"]) {
+            NSDictionary *record = before[service];
+            pid_t pid = [record[@"pid"] intValue];
+            signals[service] = @0;
+            if (pid <= 1 || InspectorOriginalProcessGone(record)) { continue; }
+            // Recheck identity immediately before the single fixed SIGTERM.
+            char buffer[CLOUDCODE_PROC_PATH_MAX] = {0};
+            if (ProcPidPath()(pid, buffer, sizeof(buffer)) <= 0
+                || ![[NSString stringWithUTF8String:buffer] isEqualToString:record[@"path"]]
+                || !IsInspectorServiceExecutable(record[@"path"], service)) {
+                error = [service stringByAppendingString:@":identity-changed-before-signal"];
+                break;
+            }
+            if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
+                error = [NSString stringWithFormat:@"%@:signal-failed:%d", service, errno];
+                break;
+            }
+            signals[service] = @1;
+        }
+        BOOL originalsGone = NO;
+        if (!error) {
+            for (NSUInteger attempt = 0; attempt < 60; attempt++) {
+                originalsGone = InspectorOriginalProcessGone(before[@"axauditd"])
+                    && InspectorOriginalProcessGone(before[@"AccessibilityUIServer"]);
+                if (originalsGone) { break; }
+                usleep(100000);
+            }
+            if (!originalsGone) { error = @"original-service-process-still-running"; }
+        }
+    }
+    NSString *afterError = nil;
+    NSDictionary *after = before ? InspectorServiceSnapshot(&afterError) : nil;
+    if (!error && afterError) { error = afterError; }
+    NSDictionary *result = @{
+        @"ok": @(!error), @"mode": reset ? @"reset" : @"observe",
+        @"before": before ?: @{}, @"after": after ?: @{}, @"signals": signals,
+        @"error": error ?: @"", @"visualStateVerified": @NO
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+    if (!data) { return 70; }
+    fwrite(data.bytes, 1, data.length, stdout);
+    fputc('\n', stdout);
+    return error ? 34 : 0;
+}
+
 static NSArray<NSNumber *> *ProcessesUnderBundlePath(NSString *bundlePath)
 {
     NSString *original = NormalizePath(bundlePath);
@@ -2055,6 +2172,12 @@ static int CloudCodeRunOneShotCommand(int argc, const char *argv[])
         }
         if ([command isEqualToString:@"gui-clear-stale-automation"]) {
             return ClearLegacyCloudCodeAXAutomationState();
+        }
+        if ([command isEqualToString:@"inspector-runtime-json"]) {
+            if (argc < 3) { return 10; }
+            NSString *mode = [NSString stringWithUTF8String:argv[2]];
+            if (![mode isEqualToString:@"observe"] && ![mode isEqualToString:@"reset"]) { return 10; }
+            return InspectorRuntimeMaintenanceJSON([mode isEqualToString:@"reset"]);
         }
         if ([command isEqualToString:@"gui-tap"]) {
             if (argc < 4) { return 10; }
