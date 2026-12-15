@@ -155,7 +155,8 @@ final class CloudCodeLaunchUITests: XCTestCase {
         settingsTab.tap()
 
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 10), "设置页未能稳定打开")
-        XCTAssertTrue(app.secureTextFields["替换当前选择的 Key"].waitForExistence(timeout: 10), "Key 输入框不可用")
+        let keyField = app.secureTextFields["替换当前选择的 Key"]
+        XCTAssertTrue(reveal(keyField, in: app), "Key 输入框不可用")
         let addProvider = app.buttons["添加自定义厂商"]
         XCTAssertTrue(reveal(addProvider, in: app), "自定义厂商入口不可用")
 

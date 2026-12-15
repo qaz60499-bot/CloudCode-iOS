@@ -230,7 +230,7 @@ jobs:
           xcodebuild \
             -project CloudCodeIOS.xcodeproj \
             -scheme CloudCodeIOS \
-            -configuration Release \
+            -configuration Debug \
             -destination "platform=iOS Simulator,id=$UDID" \
             -derivedDataPath build/SimulatorDerivedData \
             -resultBundlePath build/UITests.xcresult \

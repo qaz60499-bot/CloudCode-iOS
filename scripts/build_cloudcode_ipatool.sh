@@ -23,7 +23,7 @@ fi
 
 git -C "$source_root" apply --check "$repository_root/Vendor/CloudCodeIPATool/cloudcode-stdin.patch"
 git -C "$source_root" apply "$repository_root/Vendor/CloudCodeIPATool/cloudcode-stdin.patch"
-(cd "$source_root" && go test ./cmd -run '^TestCloudCodeLoginCredentialFlagsAreStdinOnly$' -count=1)
+(cd "$source_root" && go test ./cmd -run '^TestCloudCodeLoginCredential' -count=1)
 
 mkdir -p "$(dirname "$destination")"
 VERSION="2.8.1-cloudcode.1" "$source_root/tools/build-ios.sh" "$destination"

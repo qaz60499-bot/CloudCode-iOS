@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           brew install xcodegen
-          xcodegen --version | grep -F '2.46.0'
+          xcodegen --version | grep -F '2.49.1'
 
       - name: Run full core package tests and impacted AX/provider tests
         run: |
