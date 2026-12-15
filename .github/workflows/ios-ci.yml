@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build-test-ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 150
     steps:
       - name: Checkout
