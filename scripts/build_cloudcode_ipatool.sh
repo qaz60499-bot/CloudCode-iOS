@@ -35,8 +35,12 @@ if [[ ! -s "$destination" ]] || ! grep -aFq "$protocol_marker" "$destination"; t
   echo "FAIL: built iOS ipatool is missing or has the wrong Cloud Code protocol marker" >&2
   exit 11
 fi
-if ! lipo -verify_arch arm64 "$destination" >/dev/null 2>&1; then
+lipo_tool="$(xcrun --find lipo)"
+readonly lipo_tool
+if ! "$lipo_tool" -verify_arch arm64 "$destination" >/dev/null 2>&1; then
   echo "FAIL: built CloudCodeIPATool is not an iOS arm64 executable" >&2
+  file "$destination" >&2 || true
+  "$lipo_tool" -info "$destination" >&2 || true
   exit 12
 fi
 if ! ldid -e "$destination" | plutil -lint - >/dev/null; then
