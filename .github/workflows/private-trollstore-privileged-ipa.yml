@@ -24,13 +24,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          RUNS_JSON="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ios-ci.yml --commit "$GITHUB_SHA" --status completed --limit 10 --json conclusion,headSha,databaseId)"
+          RUNS_JSON="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/ios-ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100")"
           python3 - "$GITHUB_SHA" "$RUNS_JSON" <<'PY'
           import json
           import sys
           head = sys.argv[1]
-          runs = json.loads(sys.argv[2])
-          if not any(run.get("headSha") == head and run.get("conclusion") == "success" for run in runs):
+          pages = json.loads(sys.argv[2])
+          runs = [run for page in pages for run in page.get("workflow_runs", [])]
+          if not any(run.get("head_sha") == head and run.get("conclusion") == "success" for run in runs):
               raise SystemExit("FAIL: privileged IPA cannot be produced until iOS CI and IPA succeeds for this exact commit")
           print("PASS: exact commit already passed release-simulator cold-launch/relaunch CI")
           PY
