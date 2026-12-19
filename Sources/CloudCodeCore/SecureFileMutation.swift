@@ -324,7 +324,8 @@ public struct SecureFileMutation: Sendable {
         destinationAllowedRoot: URL?,
         createDestinationIntermediates: Bool = true,
         expectedSourceIdentity: SecureFileIdentity? = nil,
-        expectedDestinationParentIdentity: SecureFileIdentity? = nil
+        expectedDestinationParentIdentity: SecureFileIdentity? = nil,
+        maxBytes: Int? = nil
     ) throws {
         let sourceParent = try openParent(
             of: approvedSource,
@@ -342,6 +343,11 @@ public struct SecureFileMutation: Sendable {
         var sourceStat = stat()
         guard fstat(sourceFD, &sourceStat) == 0 else { throw SecureFileMutationError.posix(errno) }
         guard (sourceStat.st_mode & S_IFMT) == S_IFREG else { throw SecureFileMutationError.invalidPath }
+        if let maxBytes {
+            guard maxBytes >= 0, sourceStat.st_size >= 0, sourceStat.st_size <= maxBytes else {
+                throw SecureFileMutationError.invalidPath
+            }
+        }
         try requireIdentity(expectedSourceIdentity, actual: sourceStat)
 
         let destinationParent = try openParent(
@@ -378,7 +384,7 @@ public struct SecureFileMutation: Sendable {
             }
         }
 
-        try copyAll(from: sourceFD, to: destinationFD)
+        try copyAll(from: sourceFD, to: destinationFD, maxBytes: maxBytes)
         guard fsync(destinationFD) == 0 else { throw SecureFileMutationError.posix(errno) }
         try verifyFileDescriptorsEqual(sourceFD, destinationFD)
         try assertPinnedDirectoryStillMatches(sourceParent.fd, path: sourceParent.path)
@@ -728,8 +734,9 @@ public struct SecureFileMutation: Sendable {
         }
     }
 
-    private func copyAll(from sourceFD: Int32, to destinationFD: Int32) throws {
+    private func copyAll(from sourceFD: Int32, to destinationFD: Int32, maxBytes: Int? = nil) throws {
         var buffer = [UInt8](repeating: 0, count: 256 * 1024)
+        var total = 0
         while true {
             let readCount = buffer.withUnsafeMutableBytes { rawBuffer in
                 read(sourceFD, rawBuffer.baseAddress, rawBuffer.count)
@@ -739,6 +746,10 @@ public struct SecureFileMutation: Sendable {
                 throw SecureFileMutationError.posix(errno)
             }
             if readCount == 0 { break }
+            if let maxBytes {
+                guard readCount <= maxBytes - total else { throw SecureFileMutationError.invalidPath }
+            }
+            total += readCount
 
             var offset = 0
             while offset < readCount {

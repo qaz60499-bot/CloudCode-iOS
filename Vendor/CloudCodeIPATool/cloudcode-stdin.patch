@@ -1,0 +1,191 @@
+diff --git a/cmd/auth.go b/cmd/auth.go
+index 7099ab0b8f1624473820d56cd1f467463fdde466..83374ad05ff0202a28d2a3eb08f18ef7d5f21bc9 100644
+--- a/cmd/auth.go
++++ b/cmd/auth.go
+@@ -25,6 +25,7 @@ func authCmd() *cobra.Command {
+ 
+ func loginCmd() *cobra.Command {
+ 	var email, password, authCode string
++	var cloudCodeStdinCredentials bool
+ 
+ 	cmd := &cobra.Command{
+ 		Use:   "login",
+@@ -32,8 +33,16 @@ func loginCmd() *cobra.Command {
+ 		RunE: func(cmd *cobra.Command, args []string) error {
+ 			interactive := cmd.Context().Value(interactiveKey).(bool)
+ 
++			if cloudCodeStdinCredentials {
++				var err error
++				email, password, authCode, err = parseCloudCodeCredentials(cmd.InOrStdin())
++				if err != nil {
++					return err
++				}
++			}
++
+ 			if email == "" && !interactive {
+-				return errors.New("an Apple ID is required when not running in interactive mode; use the \"--email\" flag")
++				return errors.New("an Apple ID is required when not running in interactive mode; use the \"--cloudcode-stdin-credentials\" flag")
+ 			}
+ 
+ 			if email == "" && interactive {
+@@ -71,7 +80,6 @@ func loginCmd() *cobra.Command {
+ 				}
+ 
+ 				dependencies.Logger.Verbose().
+-					Str("email", email).
+ 					Bool("authCodeProvided", authCode != "").
+ 					Msg("logging in")
+ 
+@@ -111,9 +119,7 @@ func loginCmd() *cobra.Command {
+ 		},
+ 	}
+ 
+-	cmd.Flags().StringVarP(&email, "email", "e", "", "Apple ID email address or phone number (required)")
+-	cmd.Flags().StringVarP(&password, "password", "p", "", "password for the Apple ID (required)")
+-	cmd.Flags().StringVar(&authCode, "auth-code", "", "2FA code for the Apple ID")
++	cmd.Flags().BoolVar(&cloudCodeStdinCredentials, "cloudcode-stdin-credentials", false, "read Apple ID, password, and optional 2FA code from stdin")
+ 
+ 	return cmd
+ }
+diff --git a/cmd/cloudcode_credentials.go b/cmd/cloudcode_credentials.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..90f45d0bf8b732eeb780efc62e9e463173d9d5f0
+--- /dev/null
++++ b/cmd/cloudcode_credentials.go
+@@ -0,0 +1,39 @@
++package cmd
++
++import (
++	"errors"
++	"io"
++	"strings"
++)
++
++const cloudCodeCredentialInputLimit = 64 * 1024
++
++func parseCloudCodeCredentials(reader io.Reader) (string, string, string, error) {
++	data, err := io.ReadAll(io.LimitReader(reader, cloudCodeCredentialInputLimit+1))
++	if err != nil {
++		return "", "", "", errors.New("failed to read Cloud Code credential input")
++	}
++	if len(data) > cloudCodeCredentialInputLimit {
++		return "", "", "", errors.New("Cloud Code credential input is too large")
++	}
++
++	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
++	for len(lines) > 0 && lines[len(lines)-1] == "" {
++		lines = lines[:len(lines)-1]
++	}
++	if len(lines) < 2 || len(lines) > 3 {
++		return "", "", "", errors.New("Cloud Code credential input must contain Apple ID, password, and at most one 2FA code")
++	}
++
++	email := strings.TrimSpace(lines[0])
++	password := lines[1]
++	authCode := ""
++	if len(lines) == 3 {
++		authCode = strings.TrimSpace(lines[2])
++	}
++	if email == "" || password == "" {
++		return "", "", "", errors.New("Cloud Code credential input must contain a non-empty Apple ID and password")
++	}
++
++	return email, password, authCode, nil
++}
+diff --git a/cmd/cloudcode_credentials_test.go b/cmd/cloudcode_credentials_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..01cad4104421c24dff39e657182a0ed115604b12
+--- /dev/null
++++ b/cmd/cloudcode_credentials_test.go
+@@ -0,0 +1,70 @@
++package cmd
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestCloudCodeLoginCredentialFlagsAreStdinOnly(t *testing.T) {
++	command := loginCmd()
++	for _, name := range []string{"email", "password", "auth-code"} {
++		if command.Flags().Lookup(name) != nil {
++			t.Fatalf("login command exposes credential flag %q", name)
++		}
++	}
++	if command.Flags().Lookup("cloudcode-stdin-credentials") == nil {
++		t.Fatal("login command is missing the stdin credential flag")
++	}
++}
++
++func TestCloudCodeLoginCredentialParser(t *testing.T) {
++	testCases := []struct {
++		name         string
++		input        string
++		wantEmail    string
++		wantPassword string
++		wantAuthCode string
++		wantErr      bool
++	}{
++		{name: "two lines without 2FA", input: "person@example.com\nx\n", wantEmail: "person@example.com", wantPassword: "x"},
++		{name: "CRLF trims fields but preserves password", input: "  person@example.com \r\n x \r\n 123456 \r\n", wantEmail: "person@example.com", wantPassword: " x ", wantAuthCode: "123456"},
++		{name: "trailing blank lines", input: "person@example.com\nx\n\n", wantEmail: "person@example.com", wantPassword: "x"},
++		{name: "empty input", input: "", wantErr: true},
++		{name: "empty email", input: " \nx\n123456", wantErr: true},
++		{name: "empty password", input: "person@example.com\n\n123456", wantErr: true},
++		{name: "too many lines", input: "person@example.com\nx\n123456\nextra", wantErr: true},
++	}
++
++	for _, testCase := range testCases {
++		t.Run(testCase.name, func(t *testing.T) {
++			email, password, authCode, err := parseCloudCodeCredentials(strings.NewReader(testCase.input))
++			if (err != nil) != testCase.wantErr {
++				t.Fatalf("error = %v, wantErr %t", err, testCase.wantErr)
++			}
++			if err != nil {
++				return
++			}
++			if email != testCase.wantEmail {
++				t.Errorf("email = %q, want %q", email, testCase.wantEmail)
++			}
++			if password != testCase.wantPassword {
++				t.Errorf("password = %q, want %q", password, testCase.wantPassword)
++			}
++			if authCode != testCase.wantAuthCode {
++				t.Errorf("2FA code = %q, want %q", authCode, testCase.wantAuthCode)
++			}
++		})
++	}
++}
++
++func TestCloudCodeLoginCredentialParserInputLimit(t *testing.T) {
++	inputAtLimit := "a\n" + strings.Repeat("p", cloudCodeCredentialInputLimit-2)
++	if _, _, _, err := parseCloudCodeCredentials(strings.NewReader(inputAtLimit)); err != nil {
++		t.Fatalf("exact input limit was rejected: %v", err)
++	}
++
++	inputOverLimit := "a\n" + strings.Repeat("p", cloudCodeCredentialInputLimit-1)
++	if _, _, _, err := parseCloudCodeCredentials(strings.NewReader(inputOverLimit)); err == nil {
++		t.Fatal("input larger than the limit was accepted")
++	}
++}
+diff --git a/cmd/cloudcode_protocol.go b/cmd/cloudcode_protocol.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1749fc7da17e366c447a940c459d36a7db5ecabf
+--- /dev/null
++++ b/cmd/cloudcode_protocol.go
+@@ -0,0 +1,3 @@
++package cmd
++
++const cloudCodeProtocolMarker = "cloudcode-ipatool-protocol=1"
+diff --git a/cmd/root.go b/cmd/root.go
+index b2aa044ea18459938dc1b02e69c97b3c911309a6..e4e8641b10ae782ecd3c2bc213b799b242252e42 100644
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -29,6 +29,7 @@ func rootCmd() *cobra.Command {
+ 		SilenceErrors: true,
+ 		SilenceUsage:  true,
+ 		Version:       version,
++		Annotations:   map[string]string{"cloudcode-ipatool-protocol": cloudCodeProtocolMarker},
+ 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+ 			ctx := context.WithValue(context.Background(), interactiveKey, !nonInteractive)
+ 			cmd.SetContext(ctx)

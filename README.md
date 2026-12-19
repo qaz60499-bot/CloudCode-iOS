@@ -1,5 +1,42 @@
 # Cloud Code iOS
 
+## Import a desktop Provider configuration
+
+`scripts/export_provider_config.py` exports explicitly selected providers from the existing
+CloudRuntime registry. Version 2 includes the HTTPS Base URL, authentication, protocol,
+and separate model/protocol scopes for each Key. Synced providers use stable
+`imported-<desktop-provider-id>` identifiers so they do not replace bundled providers.
+
+```powershell
+& 'D:\Python314\python.exe' -B scripts/export_provider_config.py --provider PROVIDER_ID --dry-run
+& 'D:\Python314\python.exe' -B scripts/export_provider_config.py --provider PROVIDER_ID --output 'D:\CloudCodePrivate\provider-config.json'
+```
+
+Replace `PROVIDER_ID` with a selected registry ID; repeat `--provider` to include another.
+Create the destination directory beforehand. Omitting `--output` only validates and prints
+counts. File export refuses Git worktrees (including ignored directories), the runtime
+directory, linked paths, existing files, unsupported or stale catalogs, and PC loopback
+endpoints. Windows files are created with a private user/SYSTEM ACL. The JSON itself is
+plaintext: transfer it only through a trusted private channel and remove the source copy
+after import. It is never placed in an IPA or committed to Git by this exporter.
+
+On iPhone, open Settings → Key management → **导入厂商配置（文件 / 粘贴）**.
+Choose JSON or explicitly paste, review the destination and scopes, then confirm. Keys
+go to device-only Keychain; ordinary configuration stores metadata and fingerprints.
+All keys are read back before the metadata commit; a failed commit rolls back Keychain.
+Imports wait until running tasks and Provider checks finish. A changed preview must be
+read again. Import does not contact the upstream; use the existing Key check/model refresh
+after selecting the imported provider. Successfully pasted content is cleared only if the
+clipboard still contains that same configuration. Source files are retained for the user
+to delete. Legacy v1 Key-only JSON is supported only for existing providers and slots;
+unknown entries cause the entire preview to fail.
+
+Local exporter regression: `D:\Python314\python.exe -B -m unittest discover -s scripts/tests -p test_export_provider_config.py`.
+On macOS, run `swift test --filter ProviderConfigurationTransferTests`,
+`swift test --filter IPAInstallSnapshotTests`, and `swift test --filter CurrentContainerResolutionTests`,
+followed by the existing core suite and unsigned iOS build from `ios-ci.yml`.
+Windows syntax checks do not prove Swift type correctness, signing, or device behavior.
+
 Cloud Code iOS is an independent, on-device, Tool-first agent for iPhone. It is not a RemoteAI module and does not require the Windows RemoteAI Agent.
 
 Phase 1 focuses on a native Agent Core, capability-aware phone intelligence, structured filesystem/app/IPA tools, transactional safety, resumable tasks, and a native SwiftUI activity console. TrollStore/high-privilege support is treated as a capability layer rather than an assumption.

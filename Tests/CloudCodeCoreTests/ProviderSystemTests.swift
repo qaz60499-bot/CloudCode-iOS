@@ -78,9 +78,18 @@ final class ProviderCatalogTests: XCTestCase {
     func testJustwokerMatchesCurrentDesktopBearerAuthAndExactModelProtocolEvidence() throws {
         let provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == "https-api-justwoker-icu" }))
         XCTAssertEqual(provider.authMode, .bearer)
+        XCTAssertEqual(provider.models, [
+            "claude-opus-5",
+            "claude-opus-5-thinking",
+            "claude-opus-4-8",
+            "claude-opus-4-8-thinking"
+        ])
         XCTAssertEqual(provider.protocolFor(model: "claude-opus-5", keySlotID: "slot-1"), .anthropic)
         XCTAssertEqual(provider.protocolFor(model: "claude-opus-5-thinking", keySlotID: "slot-1"), .anthropic)
+        XCTAssertEqual(provider.protocolFor(model: "claude-opus-4-8", keySlotID: "slot-1"), .anthropic)
+        XCTAssertEqual(provider.protocolFor(model: "claude-opus-4-8-thinking", keySlotID: "slot-1"), .anthropic)
         XCTAssertEqual(provider.protocolCandidates(for: "claude-opus-5", keySlotID: "slot-1"), [.anthropic])
+        XCTAssertEqual(provider.protocolCandidates(for: "claude-opus-4-8", keySlotID: "slot-1"), [.anthropic])
     }
 
     func testGorouterWithoutExactModelProtocolEvidenceKeepsBoundedProtocolCandidates() throws {
@@ -273,6 +282,40 @@ final class ProviderCatalogTests: XCTestCase {
         XCTAssertEqual(provider.models, liveModels)
         XCTAssertFalse(provider.selectableModels(for: "slot-1").contains("gpt-5.5"))
         XCTAssertEqual(provider.protocolCandidates(for: "deepseek-v4-flash", keySlotID: "slot-1"), [.openAIChat, .anthropic])
+    }
+
+    func testAuthoritativeLiveCatalogCanReplacePreviousModelsWithEmptyWithoutUnion() throws {
+        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        XCTAssertFalse(provider.selectableModels(for: "slot-1").isEmpty)
+
+        provider.applyLiveModelCatalog([], keySlotID: "slot-1", authoritative: true)
+
+        XCTAssertTrue(provider.selectableModels(for: "slot-1").isEmpty)
+        XCTAssertTrue(provider.models.isEmpty)
+    }
+
+    func testLiveModelCatalogCacheSurvivesRestartAndRespectsManualKeyOverride() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CloudCodeLiveCatalog-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("live-model-catalogs.json")
+        var provider = try XCTUnwrap(ProviderCatalog.desktopSnapshot.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        let liveModels = ["claude-opus-5", "gpt-5.6-sol", "new-live-model"]
+        provider.applyLiveModelCatalog(liveModels, keySlotID: "slot-1", authoritative: true)
+        try ProviderLiveModelCatalogCache.persist(provider: provider, keySlotID: "slot-1", to: url)
+
+        let restored = ProviderLiveModelCatalogCache.applyingCachedCatalogs(to: ProviderCatalog.desktopSnapshot, from: url)
+        let restoredProvider = try XCTUnwrap(restored.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        XCTAssertEqual(restoredProvider.selectableModels(for: "slot-1"), liveModels)
+
+        let reference = ProviderCatalog.keyReference(providerID: ProviderCatalog.agentRouterID, keySlotID: "slot-1")
+        let excluded = ProviderLiveModelCatalogCache.applyingCachedCatalogs(
+            to: ProviderCatalog.desktopSnapshot,
+            from: url,
+            excludingKeyReferences: [reference]
+        )
+        let excludedProvider = try XCTUnwrap(excluded.first(where: { $0.id == ProviderCatalog.agentRouterID }))
+        XCTAssertNotEqual(excludedProvider.selectableModels(for: "slot-1"), liveModels)
+        XCTAssertFalse(excludedProvider.selectableModels(for: "slot-1").contains("new-live-model"))
     }
 
     func testPerKeyModelScopeOverridesProviderCatalog() throws {
@@ -1149,6 +1192,7 @@ final class ProviderRouterTests: XCTestCase {
 final class ProviderDiscoveryTests: XCTestCase {
     override func tearDown() {
         ProviderDiscoveryURLProtocol.reset()
+        ProviderGeminiDiscoveryURLProtocol.reset()
         super.tearDown()
     }
 
@@ -1175,6 +1219,152 @@ final class ProviderDiscoveryTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-secret")
         XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "claude-cli/1.0.120 (external, cli)")
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-app"), "cli")
+    }
+
+    func testClineDashboardURLDiscoveryUsesDocumentedAPIRoot() async throws {
+        ProviderTestURLProtocol.install(
+            status: 200,
+            body: Data("{\"data\":[{\"id\":\"anthropic/claude-sonnet-4-6\"}]}".utf8),
+            headers: ["Content-Type": "application/json"]
+        )
+        defer { ProviderTestURLProtocol.reset() }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProviderTestURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let models = try await ProviderDiscoveryClient(session: session).discoverModels(
+            baseURL: URL(string: "https://app.cline.bot/")!,
+            apiKey: "test-secret",
+            authMode: .bearer
+        )
+
+        XCTAssertEqual(models, ["anthropic/claude-sonnet-4-6"])
+        let request = try XCTUnwrap(ProviderTestURLProtocol.lastRequest())
+        XCTAssertEqual(request.url?.absoluteString, "https://api.cline.bot/api/v1/models")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-secret")
+    }
+
+    func testGeminiOfficialDiscoveryPrioritizesExplicitModelAndUsesRuntimeCompatibleProbeBody() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProviderGeminiDiscoveryURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let result = try await ProviderDiscoveryClient(session: session).discover(
+            baseURL: URL(string: "https://generativelanguage.googleapis.com")!,
+            apiKey: "test-secret",
+            preferredAuthMode: .bearer,
+            fallbackInferenceCandidates: ["gemini-3.8-flash"],
+            inferenceProtocols: [.openAIChat],
+            allowAlternateAuthModes: false
+        )
+
+        XCTAssertEqual(result.readiness, .ready)
+        XCTAssertEqual(result.authMode, .xAPIKey)
+        XCTAssertEqual(result.protocols, [.openAIChat])
+        XCTAssertEqual(result.models.first, "gemini-3.8-flash")
+        XCTAssertEqual(ProviderGeminiDiscoveryURLProtocol.requestCount(), 2, "official Gemini discovery should need one native catalog GET and one native explicit-model inference probe")
+        let probe = try XCTUnwrap(ProviderGeminiDiscoveryURLProtocol.probeBody())
+        XCTAssertNotNil(probe["contents"])
+        XCTAssertNil(probe["model"], "Gemini native model id belongs in the request path, not the JSON body")
+        XCTAssertNil(probe["stream"], "Gemini native validation uses the non-streaming generateContent method")
+    }
+
+    func testGeminiOfficialDiscoveryOverridesStaleXAPIKeyAuthWithBearer() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProviderGeminiDiscoveryURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let result = try await ProviderDiscoveryClient(session: session).discover(
+            baseURL: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")!,
+            apiKey: "test-secret",
+            preferredAuthMode: .xAPIKey,
+            fallbackInferenceCandidates: ["gemini-3.8-flash"],
+            inferenceProtocols: [.openAIChat],
+            allowAlternateAuthModes: false
+        )
+
+        XCTAssertEqual(result.readiness, .ready)
+        XCTAssertEqual(result.authMode, .xAPIKey)
+        XCTAssertEqual(result.protocols, [.openAIChat])
+        XCTAssertEqual(result.models.first, "gemini-3.8-flash")
+        XCTAssertEqual(ProviderGeminiDiscoveryURLProtocol.requestCount(), 2)
+    }
+
+    func testGeminiOfficialDiscoveryPrioritizesChatCapableCatalogModelWithoutManualModel() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ProviderGeminiDiscoveryURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let result = try await ProviderDiscoveryClient(session: session).discover(
+            baseURL: URL(string: "https://generativelanguage.googleapis.com")!,
+            apiKey: "test-secret",
+            preferredAuthMode: .bearer,
+            inferenceProtocols: [.openAIChat],
+            allowAlternateAuthModes: false
+        )
+
+        XCTAssertEqual(result.readiness, .ready)
+        XCTAssertEqual(result.models.first, "gemini-3-flash-preview")
+        XCTAssertEqual(result.protocols, [.openAIChat])
+        XCTAssertEqual(ProviderGeminiDiscoveryURLProtocol.requestCount(), 2, "a live chat-capable Gemini model outside the first 12 catalog rows must be ranked into the bounded probe set")
+        XCTAssertNotNil(ProviderGeminiDiscoveryURLProtocol.probeBody()?["contents"], "native Gemini probe carries the model in the URL and contents in the JSON body")
+    }
+
+    func testOfficialGeminiProfileNormalizationForcesCompatibleProtocolAndAuth() {
+        let profile = ProviderProfile(
+            id: "custom-google",
+            displayName: "Google Gemini",
+            baseURL: URL(string: "https://generativelanguage.googleapis.com")!,
+            protocols: [.anthropic, .openAIResponses],
+            preferredProtocol: .anthropic,
+            authMode: .xAPIKey,
+            models: ["models/gemini-3.8-flash"],
+            keySlots: [ProviderKeySlot(
+                id: "slot-1",
+                label: "Key 1",
+                fingerprint: "abc",
+                models: ["models/gemini-3.8-flash"],
+                protocols: [.anthropic],
+                modelProtocols: ["models/gemini-3.8-flash": [.anthropic]]
+            )],
+            source: .custom,
+            customModelAllowed: true
+        ).normalizedForOfficialCompatibilityEndpoint()
+
+        XCTAssertEqual(profile.baseURL.absoluteString, "https://generativelanguage.googleapis.com/v1beta/")
+        XCTAssertEqual(profile.protocols, [.openAIChat])
+        XCTAssertEqual(profile.preferredProtocol, .openAIChat)
+        XCTAssertEqual(profile.authMode, .xAPIKey)
+        XCTAssertEqual(profile.models, ["gemini-3.8-flash"])
+        XCTAssertEqual(profile.keySlots.first?.protocols, [.openAIChat])
+        XCTAssertEqual(profile.keySlots.first?.models, ["gemini-3.8-flash"])
+        XCTAssertEqual(profile.keySlots.first?.modelProtocols["gemini-3.8-flash"], [.openAIChat])
+    }
+
+    func testGeminiInferenceCandidateRankingPullsChatModelIntoBoundedProbeWindow() {
+        let specialized = (0..<12).map { "text-embedding-\($0)" }
+        let candidates = ProviderDiscoveryClient.inferenceCandidates(
+            fallbackInferenceCandidates: [],
+            catalogModels: specialized + ["gemini-3.8-flash"],
+            baseURL: URL(string: "https://generativelanguage.googleapis.com")!,
+            limit: 12
+        )
+        XCTAssertEqual(candidates.first, "gemini-3.8-flash")
+        XCTAssertEqual(candidates.count, 12)
+    }
+
+    func testInferenceCandidateRankingDoesNotReorderOrdinaryCompatibleProviderCatalog() {
+        let candidates = ProviderDiscoveryClient.inferenceCandidates(
+            fallbackInferenceCandidates: [],
+            catalogModels: (0..<14).map { "model-\($0)" },
+            baseURL: URL(string: "https://api.example.com")!,
+            limit: 12
+        )
+        XCTAssertEqual(candidates, (0..<12).map { "model-\($0)" })
     }
 
     func testAgentRouterDiscoveryCanRestrictCatalogToPreferredAuthMode() async throws {
@@ -1648,6 +1838,64 @@ final class ProviderProtocolClientTests: XCTestCase {
         )
         for try await _ in anthropic.stream(configuration: anthropicConfiguration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
         XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://example.com/v1/messages")
+
+        ProviderTestURLProtocol.install(status: 200, body: Data("data: [DONE]\n\n".utf8), headers: ["Content-Type": "text/event-stream"])
+        let clineDashboardConfiguration = ProviderConfiguration(
+            name: "Cline",
+            baseURL: URL(string: "https://app.cline.bot/")!,
+            model: "anthropic/claude-sonnet-4-6",
+            apiKeyReference: "key",
+            protocolName: ProviderProtocol.openAIChat.rawValue
+        )
+        for try await _ in chat.stream(configuration: clineDashboardConfiguration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://api.cline.bot/api/v1/chat/completions")
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
+        XCTAssertNil(ProviderTestURLProtocol.lastRequest()?.value(forHTTPHeaderField: "x-api-key"))
+
+        let geminiStream = Data("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n".utf8)
+        ProviderTestURLProtocol.install(status: 200, body: geminiStream, headers: ["Content-Type": "text/event-stream"])
+        let geminiCompatibilityConfiguration = ProviderConfiguration(
+            name: "Gemini Native",
+            baseURL: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/")!,
+            model: "gemini-2.5-flash",
+            apiKeyReference: "key",
+            protocolName: ProviderProtocol.openAIChat.rawValue,
+            authModeName: ProviderAuthMode.bearer.rawValue
+        )
+        for try await _ in chat.stream(configuration: geminiCompatibilityConfiguration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.value(forHTTPHeaderField: "x-goog-api-key"), "secret")
+        XCTAssertNil(ProviderTestURLProtocol.lastRequest()?.value(forHTTPHeaderField: "Authorization"))
+
+        var geminiRootConfiguration = geminiCompatibilityConfiguration
+        geminiRootConfiguration.baseURL = URL(string: "https://generativelanguage.googleapis.com")!
+        for try await _ in chat.stream(configuration: geminiRootConfiguration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+
+        var geminiLegacyNativeConfiguration = geminiCompatibilityConfiguration
+        geminiLegacyNativeConfiguration.baseURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")!
+        geminiLegacyNativeConfiguration.authModeName = ProviderAuthMode.xAPIKey.rawValue
+        for try await _ in chat.stream(configuration: geminiLegacyNativeConfiguration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+        XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.value(forHTTPHeaderField: "x-goog-api-key"), "secret")
+        XCTAssertNil(ProviderTestURLProtocol.lastRequest()?.value(forHTTPHeaderField: "Authorization"))
+
+        let sampleTool = ProviderToolSchema(name: "files_read", description: "read file", properties: ["path": "string"], required: ["path"])
+        for try await _ in chat.stream(configuration: geminiCompatibilityConfiguration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: [sampleTool]) {}
+        let toolRequest = try XCTUnwrap(ProviderTestURLProtocol.lastRequest())
+        let toolBodyData = try XCTUnwrap(ProviderTestURLProtocol.lastRequestBody())
+        let toolBody = try XCTUnwrap(try JSONSerialization.jsonObject(with: toolBodyData) as? [String: Any])
+        let toolsList = try XCTUnwrap(toolBody["tools"] as? [[String: Any]])
+        let decls = try XCTUnwrap(toolsList.first?["functionDeclarations"] as? [[String: Any]])
+        let firstDecl = try XCTUnwrap(decls.first)
+        XCTAssertEqual(firstDecl["name"] as? String, "files_read")
+        XCTAssertEqual(firstDecl["description"] as? String, "read file")
+        let params = try XCTUnwrap(firstDecl["parameters"] as? [String: Any])
+        XCTAssertEqual(params["type"] as? String, "object")
+        let props = try XCTUnwrap(params["properties"] as? [String: Any])
+        XCTAssertEqual((props["path"] as? [String: Any])?["type"] as? String, "string")
+        XCTAssertEqual(params["required"] as? [String], ["path"])
+        XCTAssertNil(params["additionalProperties"])
     }
 
     func testResponsesStreamingTextAndToolCall() async throws {
@@ -1678,6 +1926,119 @@ final class ProviderProtocolClientTests: XCTestCase {
         XCTAssertTrue(events.contains(.token("ok")))
         XCTAssertTrue(events.contains(.toolCall(id: "call-1", name: "files_read", argumentsJSON: "{\"path\":\"/x\"}")))
         XCTAssertEqual(ProviderTestURLProtocol.lastRequest()?.url?.absoluteString, "https://example.com/v1/responses")
+    }
+
+    func testResponsesStreamCancellationStopsUnderlyingURLRequest() async throws {
+        let tokenReceived = expectation(description: "provider token received before cancellation")
+        let requestStopped = expectation(description: "underlying URL request stopped after cancellation")
+        ProviderCancellationURLProtocol.install(stopLoadingExpectation: requestStopped)
+
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [ProviderCancellationURLProtocol.self]
+        sessionConfiguration.timeoutIntervalForRequest = 10
+        sessionConfiguration.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: sessionConfiguration)
+        let client = OpenAIResponsesProviderClient(
+            session: session,
+            retryPolicy: RetryPolicy(maxAttempts: 1, initialDelayNanoseconds: 0)
+        )
+        let configuration = ProviderConfiguration(
+            name: "Responses",
+            baseURL: URL(string: "https://example.com/v1")!,
+            model: "gpt-test",
+            apiKeyReference: "key",
+            protocolName: ProviderProtocol.openAIResponses.rawValue,
+            authModeName: ProviderAuthMode.bearer.rawValue
+        )
+        let consumer = Task {
+            do {
+                for try await event in client.stream(
+                    configuration: configuration,
+                    apiKey: "secret",
+                    messages: [ChatMessage(role: .user, content: "hi")],
+                    tools: []
+                ) {
+                    if event == .token("ready") {
+                        tokenReceived.fulfill()
+                    }
+                }
+            } catch {}
+        }
+        defer {
+            consumer.cancel()
+            session.invalidateAndCancel()
+            ProviderCancellationURLProtocol.reset()
+        }
+
+        await fulfillment(of: [tokenReceived], timeout: 3)
+        consumer.cancel()
+        await fulfillment(of: [requestStopped], timeout: 3)
+        _ = await consumer.result
+    }
+
+    func testRateLimitWithOpenErrorBodyFinishesAndCancelsTransport() async throws {
+        let requestStopped = expectation(description: "open 429 response is cancelled after bounded body read")
+        let requestFinished = expectation(description: "rate limit is surfaced")
+        ProviderStalledHTTPErrorURLProtocol.install(stopLoadingExpectation: requestStopped)
+        let configuration = ProviderConfiguration(name: "Responses", baseURL: URL(string: "https://example.com/v1")!, model: "gpt-test", apiKeyReference: "key", protocolName: ProviderProtocol.openAIResponses.rawValue, authModeName: ProviderAuthMode.bearer.rawValue)
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [ProviderStalledHTTPErrorURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        let client = OpenAIResponsesProviderClient(session: session, retryPolicy: RetryPolicy(maxAttempts: 1, initialDelayNanoseconds: 0))
+        let consumer = Task {
+            do {
+                for try await _ in client.stream(configuration: configuration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+                XCTFail("HTTP 429 must finish with a rate-limit error")
+            } catch {
+                XCTAssertEqual(error as? ProviderError, .rateLimited)
+            }
+            requestFinished.fulfill()
+        }
+        defer {
+            consumer.cancel()
+            session.invalidateAndCancel()
+            ProviderStalledHTTPErrorURLProtocol.reset()
+        }
+        await fulfillment(of: [requestFinished, requestStopped], timeout: 5)
+        _ = await consumer.result
+    }
+
+    func testOversizedRateLimitBodyCancelsTransportAtBodyLimit() async throws {
+        let requestStopped = expectation(description: "oversized 429 response is cancelled at the body limit")
+        let requestFinished = expectation(description: "rate limit is surfaced")
+        ProviderOversizedHTTPErrorURLProtocol.install(stopLoadingExpectation: requestStopped)
+        let configuration = ProviderConfiguration(name: "Responses", baseURL: URL(string: "https://example.com/v1")!, model: "gpt-test", apiKeyReference: "key", protocolName: ProviderProtocol.openAIResponses.rawValue, authModeName: ProviderAuthMode.bearer.rawValue)
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [ProviderOversizedHTTPErrorURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        let client = OpenAIResponsesProviderClient(session: session, retryPolicy: RetryPolicy(maxAttempts: 1, initialDelayNanoseconds: 0))
+        let consumer = Task {
+            do {
+                for try await _ in client.stream(configuration: configuration, apiKey: "secret", messages: [ChatMessage(role: .user, content: "hi")], tools: []) {}
+                XCTFail("HTTP 429 must finish with a rate-limit error")
+            } catch {
+                XCTAssertEqual(error as? ProviderError, .rateLimited)
+            }
+            requestFinished.fulfill()
+        }
+        defer {
+            consumer.cancel()
+            session.invalidateAndCancel()
+            ProviderOversizedHTTPErrorURLProtocol.reset()
+        }
+        await fulfillment(of: [requestStopped], timeout: 1.9)
+        XCTAssertGreaterThanOrEqual(ProviderOversizedHTTPErrorURLProtocol.bytesSentCountAtStop(), 262_144)
+        XCTAssertLessThanOrEqual(
+            ProviderOversizedHTTPErrorURLProtocol.bytesSentCountAtStop(),
+            294_912,
+            "the transport may have one in-flight chunk, but must stop near the bounded error body limit"
+        )
+        XCTAssertLessThan(
+            ProviderOversizedHTTPErrorURLProtocol.stopElapsedNanoseconds() ?? UInt64.max,
+            1_900_000_000,
+            "body-limit cancellation must happen before the two-second fallback timeout measured from the response"
+        )
+        await fulfillment(of: [requestFinished], timeout: 3)
     }
 
     func testResponsesFailureEventPreservesUpstreamDetailAsProtocolIncompatibility() async throws {
@@ -2410,6 +2771,12 @@ final class ProviderProtocolClientTests: XCTestCase {
         XCTAssertFalse(ProviderEndpointHealthClassifier.shouldMarkDegraded(try! XCTUnwrap(error)))
     }
 
+    func testAgentRouterClientRejectedCanFallbackProtocolWithoutCondemningModel() {
+        let error = ProviderError.clientRejected(400)
+        XCTAssertFalse(ProviderProtocolFallbackClassifier.shouldFallback(error))
+        XCTAssertTrue(ProviderProtocolFallbackClassifier.shouldFallback(error, providerID: ProviderCatalog.agentRouterID))
+    }
+
     func testHTTP403QuotaIsCapacityNotCredentialFailure() {
         let body = Data("{\"error\":\"insufficient_user_quota\"}".utf8)
         let error = ProviderHTTPClassifier.error(for: 403, body: body)
@@ -2505,6 +2872,14 @@ final class ProviderProtocolClientTests: XCTestCase {
         XCTAssertFalse(ProviderEndpointPolicy.allowsBaseURL(URL(string: "https://user:pass@api.example.com")!))
         XCTAssertFalse(ProviderEndpointPolicy.allowsBaseURL(URL(string: "https://api.example.com?v=1")!))
         XCTAssertFalse(ProviderEndpointPolicy.allowsBaseURL(URL(string: "https://api.example.com#fragment")!))
+    }
+
+    func testProviderEndpointPolicyNormalizesOfficialGeminiModelIDs() {
+        let official = URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/")!
+        let relay = URL(string: "https://api.example.com/v1")!
+        XCTAssertEqual(ProviderEndpointPolicy.normalizedModelID(" models/gemini-3-flash-preview ", for: official), "gemini-3-flash-preview")
+        XCTAssertEqual(ProviderEndpointPolicy.normalizedModelID("gemini-3-flash-preview", for: official), "gemini-3-flash-preview")
+        XCTAssertEqual(ProviderEndpointPolicy.normalizedModelID(" models/gemini-3-flash-preview ", for: relay), "models/gemini-3-flash-preview")
     }
 
     func testProviderRedirectPolicyAllowsOnlySameOrigin() {
@@ -3245,6 +3620,96 @@ private func collectText(_ stream: AsyncThrowingStream<ProviderEvent, Error>) as
     return text
 }
 
+private final class ProviderGeminiDiscoveryURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var requestCountValue = 0
+    private static var probeBodyValue: [String: Any]?
+
+    static func reset() {
+        lock.lock()
+        requestCountValue = 0
+        probeBodyValue = nil
+        lock.unlock()
+    }
+
+    static func requestCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestCountValue
+    }
+
+    static func probeBody() -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return probeBodyValue
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.lock.lock()
+        Self.requestCountValue += 1
+        Self.lock.unlock()
+
+        let status: Int
+        let body: Data
+        if url.path == "/v1beta/models" {
+            let rows = (0..<12).map { "{\"name\":\"models/catalog-model-\($0)\"}" }.joined(separator: ",")
+            let valid = request.value(forHTTPHeaderField: "x-goog-api-key") == "test-secret"
+            body = valid
+                ? Data("{\"models\":[\(rows),{\"name\":\"models/gemini-3.8-flash\"},{\"name\":\"models/gemini-3-flash-preview\"}]}".utf8)
+                : Data(#"{"error":{"message":"missing native key"}}"#.utf8)
+            status = valid ? 200 : 401
+        } else if url.path.hasPrefix("/v1beta/models/") && url.path.hasSuffix(":generateContent") {
+            var raw = request.httpBody
+            if raw == nil, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                defer { buffer.deallocate() }
+                while true {
+                    let count = stream.read(buffer, maxLength: 4096)
+                    if count <= 0 { break }
+                    data.append(buffer, count: count)
+                }
+                raw = data
+            }
+            let object = raw.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            Self.lock.lock()
+            Self.probeBodyValue = object
+            Self.lock.unlock()
+            let model = url.path
+                .replacingOccurrences(of: "/v1beta/models/", with: "")
+                .replacingOccurrences(of: ":generateContent", with: "")
+            let valid = request.value(forHTTPHeaderField: "x-goog-api-key") == "test-secret"
+                && (model == "gemini-3.8-flash" || model == "gemini-3-flash-preview")
+                && object?["contents"] is [Any]
+            status = valid ? 200 : 400
+            body = valid
+                ? Data(#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}"#.utf8)
+                : Data(#"{"error":{"message":"invalid native probe"}}"#.utf8)
+        } else {
+            status = 404
+            body = Data(#"{"error":{"message":"unsupported path"}}"#.utf8)
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class ProviderDiscoveryURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var requestCountValue = 0
@@ -3601,6 +4066,200 @@ private final class ProviderGatewayRecoveryURLProtocol: URLProtocol, @unchecked 
     }
 
     override func stopLoading() {}
+}
+
+private final class ProviderCancellationURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var stopLoadingExpectation: XCTestExpectation?
+
+    static func install(stopLoadingExpectation: XCTestExpectation) {
+        lock.lock()
+        self.stopLoadingExpectation = stopLoadingExpectation
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stopLoadingExpectation = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(
+            self,
+            didLoad: Data("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ready\"}\n\n".utf8)
+        )
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        let expectation = Self.stopLoadingExpectation
+        Self.stopLoadingExpectation = nil
+        Self.lock.unlock()
+        expectation?.fulfill()
+    }
+}
+
+private final class ProviderStalledHTTPErrorURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var stopLoadingExpectation: XCTestExpectation?
+
+    static func install(stopLoadingExpectation: XCTestExpectation) {
+        lock.lock()
+        self.stopLoadingExpectation = stopLoadingExpectation
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stopLoadingExpectation = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: 429,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{\"error\":\"too many requests\"}".utf8))
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        let expectation = Self.stopLoadingExpectation
+        Self.stopLoadingExpectation = nil
+        Self.lock.unlock()
+        expectation?.fulfill()
+    }
+}
+
+private final class ProviderOversizedHTTPErrorURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var stopLoadingExpectation: XCTestExpectation?
+    private static var bytesSent = 0
+    private static var bytesSentAtStop = 0
+    private static var responseDeliveredAt: DispatchTime?
+    private static var stopLoadingAt: DispatchTime?
+    private static var stopped = false
+    private let sendQueue = DispatchQueue(label: "CloudCode.ProviderOversizedHTTPErrorURLProtocol")
+    private let chunkSize = 32 * 1024
+    private let totalBodyBytes = 512 * 1024
+
+    static func install(stopLoadingExpectation: XCTestExpectation) {
+        lock.lock()
+        self.stopLoadingExpectation = stopLoadingExpectation
+        bytesSent = 0
+        bytesSentAtStop = 0
+        responseDeliveredAt = nil
+        stopLoadingAt = nil
+        stopped = false
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stopLoadingExpectation = nil
+        bytesSent = 0
+        bytesSentAtStop = 0
+        responseDeliveredAt = nil
+        stopLoadingAt = nil
+        stopped = false
+        lock.unlock()
+    }
+
+    static func bytesSentCountAtStop() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bytesSentAtStop
+    }
+
+    static func stopElapsedNanoseconds() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let responseDeliveredAt, let stopLoadingAt else { return nil }
+        return stopLoadingAt.uptimeNanoseconds - responseDeliveredAt.uptimeNanoseconds
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: 429,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "Content-Length": "524288"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        Self.lock.lock()
+        Self.responseDeliveredAt = DispatchTime.now()
+        Self.lock.unlock()
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        sendQueue.async { [weak self] in
+            self?.sendNextChunk()
+        }
+    }
+
+    private func sendNextChunk() {
+        let chunk = Data(repeating: 0x78, count: chunkSize)
+        Self.lock.lock()
+        guard !Self.stopped else {
+            Self.lock.unlock()
+            return
+        }
+        Self.bytesSent += chunk.count
+        let currentBytes = Self.bytesSent
+        Self.lock.unlock()
+        client?.urlProtocol(self, didLoad: chunk)
+
+        guard currentBytes < totalBodyBytes else {
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        sendQueue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+            self?.sendNextChunk()
+        }
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        if !Self.stopped {
+            Self.stopped = true
+            Self.stopLoadingAt = DispatchTime.now()
+            Self.bytesSentAtStop = Self.bytesSent
+        }
+        let expectation = Self.stopLoadingExpectation
+        Self.stopLoadingExpectation = nil
+        Self.lock.unlock()
+        expectation?.fulfill()
+    }
 }
 
 private final class ProviderTestURLProtocol: URLProtocol, @unchecked Sendable {

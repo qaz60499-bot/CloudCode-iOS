@@ -15,3 +15,12 @@ GeneratedSecrets/
 CloudCode-Provider-Bootstrap.json
 *.mobileprovision
 nul
+.delivery/
+.review/
+.venv/
+__pycache__/
+*.pyc
+*.pem
+*.p12
+*.pfx
+*.key
