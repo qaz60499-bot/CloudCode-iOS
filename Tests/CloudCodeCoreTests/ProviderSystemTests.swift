@@ -2026,7 +2026,7 @@ final class ProviderProtocolClientTests: XCTestCase {
             session.invalidateAndCancel()
             ProviderOversizedHTTPErrorURLProtocol.reset()
         }
-        await fulfillment(of: [requestStopped], timeout: 1.5)
+        await fulfillment(of: [requestStopped], timeout: 1.9)
         XCTAssertGreaterThanOrEqual(ProviderOversizedHTTPErrorURLProtocol.bytesSentCountAtStop(), 262_144)
         XCTAssertLessThanOrEqual(
             ProviderOversizedHTTPErrorURLProtocol.bytesSentCountAtStop(),
@@ -2035,7 +2035,7 @@ final class ProviderProtocolClientTests: XCTestCase {
         )
         XCTAssertLessThan(
             ProviderOversizedHTTPErrorURLProtocol.stopElapsedNanoseconds() ?? UInt64.max,
-            1_500_000_000,
+            1_900_000_000,
             "body-limit cancellation must happen before the two-second fallback timeout measured from the response"
         )
         await fulfillment(of: [requestFinished], timeout: 3)

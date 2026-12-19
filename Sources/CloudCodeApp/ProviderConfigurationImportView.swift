@@ -112,7 +112,7 @@ struct ProviderConfigurationImportView: View {
                 guard !importing else { return }
                 switch result {
                 case .success(let url): readFile(url)
-                case .failure: message = "未能读取配置文件。"
+                case .failure: message = "文件提供方未能打开所选 JSON。请确认文件可用后再选择。"
                 }
             }
             .onDisappear { plan = nil }
@@ -143,13 +143,21 @@ struct ProviderConfigurationImportView: View {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             let files = SecureFileMutation()
-            let identity = try files.identity(of: url, allowedRoot: nil)
-            // readFile is bounded/truncating; read one extra byte so oversized input is rejected.
-            var data = try files.readFile(at: url, allowedRoot: nil, expectedIdentity: identity, maxBytes: 1_048_577)
+            var coordinationError: NSError?
+            var coordinatedData: Result<Data, Error>?
+            NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+                coordinatedData = Result {
+                    let identity = try files.identity(of: coordinatedURL, allowedRoot: nil)
+                    return try files.readFile(at: coordinatedURL, allowedRoot: nil, expectedIdentity: identity, maxBytes: 1_048_577)
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            guard let coordinatedData else { throw CocoaError(.fileReadUnknown) }
+            var data = try coordinatedData.get()
             defer { data.resetBytes(in: 0..<data.count) }
             prepare(data, fromClipboard: false)
         } catch {
-            message = "无法读取配置，请选择不超过 1 MB 的普通 JSON 文件。原文件未修改。"
+            message = "所选文件无法读取。请确认它已完整下载，并重新从“文件”中选择。原文件未修改。"
         }
     }
 

@@ -9,7 +9,7 @@ fi
 readonly upstream_tag="v2.8.1"
 readonly upstream_commit="3e84853e2e5d60540a5022b64895d496910144eb"
 readonly protocol_marker="cloudcode-ipatool-protocol=1"
-readonly destination="$1"
+readonly destination_arg="$1"
 readonly repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly work_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cloudcode-ipatool.XXXXXX")"
 readonly source_root="$work_root/source"
@@ -25,7 +25,9 @@ git -C "$source_root" apply --check "$repository_root/Vendor/CloudCodeIPATool/cl
 git -C "$source_root" apply "$repository_root/Vendor/CloudCodeIPATool/cloudcode-stdin.patch"
 (cd "$source_root" && go test ./cmd -run '^TestCloudCodeLoginCredential' -count=1)
 
-mkdir -p "$(dirname "$destination")"
+mkdir -p "$(dirname "$destination_arg")"
+readonly destination_dir="$(cd "$(dirname "$destination_arg")" && pwd)"
+readonly destination="$destination_dir/$(basename "$destination_arg")"
 VERSION="2.8.1-cloudcode.1" "$source_root/tools/build-ios.sh" "$destination"
 chmod 755 "$destination"
 
